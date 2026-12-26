@@ -1,0 +1,270 @@
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { getRequestListener } from "@hono/node-server";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport, type StreamableHTTPServerTransportOptions } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { z } from "zod";
+import { Hono, type Context } from "hono";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
+import { AppError, TASK_STATES, type Identity, type TaskState } from "./domain.js";
+import { assertAllowedOrigin, type Config } from "./config.js";
+import type { TaskRepository } from "./repository.js";
+import { createAuthenticator } from "./security.js";
+import { TaskService, type SubmitTaskInput } from "./service.js";
+
+interface AppVariables {
+  identity: Identity;
+}
+
+interface AppDependencies {
+  config: Config;
+  repository: TaskRepository;
+  service: TaskService;
+}
+
+export function createApp(dependencies: AppDependencies): Hono<{ Variables: AppVariables }> {
+  const app = new Hono<{ Variables: AppVariables }>();
+  const authenticate = createAuthenticator(dependencies.config, dependencies.repository);
+
+  app.get("/healthz", (context) => context.json({ ok: true, service: "agent-hub" }));
+  app.use("/v1/*", async (context, next) => {
+    assertAllowedOrigin(context.req.raw, dependencies.config);
+    context.set("identity", await authenticate(context.req.raw));
+    await next();
+  });
+
+  app.get("/v1/tasks", async (context) => {
+    const stateValue = context.req.query("state");
+    let state: TaskState | undefined;
+    if (stateValue) {
+      if (!TASK_STATES.includes(stateValue as TaskState)) throw new AppError(400, "invalid_state", "Unknown task state");
+      state = stateValue as TaskState;
+    }
+    const rawLimit = context.req.query("limit");
+    const limit = rawLimit === undefined ? 50 : Number(rawLimit);
+    return context.json({ tasks: await dependencies.service.list(context.get("identity"), state, limit) });
+  });
+
+  app.post("/v1/tasks", async (context) => {
+    const body = await readJsonObject(context);
+    const idempotencyKey = requiredIdempotencyKey(context.req.header("idempotency-key"));
+    if (!Object.hasOwn(body, "input")) throw new AppError(400, "invalid_input", "input is required");
+    const input: SubmitTaskInput = {
+      input: body.input as Record<string, unknown>,
+      idempotencyKey,
+    };
+    if (body.assignee !== undefined) {
+      if (body.assignee !== null && typeof body.assignee !== "string") throw new AppError(400, "invalid_assignee", "assignee must be a string or null");
+      input.assignee = body.assignee as string | null;
+    }
+    if (body.deadline !== undefined) {
+      if (body.deadline !== null && typeof body.deadline !== "string") throw new AppError(400, "invalid_deadline", "deadline must be a string or null");
+      input.deadline = body.deadline as string | null;
+    }
+    if (body.parentTaskId !== undefined) {
+      if (body.parentTaskId !== null && typeof body.parentTaskId !== "string") throw new AppError(400, "invalid_parent_task_id", "parentTaskId must be a string or null");
+      input.parentTaskId = body.parentTaskId as string | null;
+    }
+    if (body.correlationId !== undefined) {
+      if (typeof body.correlationId !== "string") throw new AppError(400, "invalid_correlation_id", "correlationId must be a UUID string");
+      input.correlationId = body.correlationId;
+    }
+    return context.json({ task: await dependencies.service.submit(context.get("identity"), input) }, 201);
+  });
+
+  app.post("/v1/tasks/:id/claim", async (context) => {
+    const body = await readJsonObject(context, true);
+    const leaseSeconds = body.leaseSeconds === undefined ? 120 : Number(body.leaseSeconds);
+    const task = await dependencies.service.claim(
+      context.get("identity"),
+      context.req.param("id"),
+      requiredIdempotencyKey(context.req.header("idempotency-key")),
+      leaseSeconds,
+    );
+    return context.json({ task });
+  });
+
+  app.post("/v1/tasks/:id/complete", async (context) => {
+    const body = await readJsonObject(context);
+    if (!Number.isInteger(body.expectedVersion)) throw new AppError(400, "invalid_version", "expectedVersion is required");
+    if (!Object.hasOwn(body, "result")) throw new AppError(400, "invalid_result", "result is required");
+    const task = await dependencies.service.complete(
+      context.get("identity"), context.req.param("id"), requiredIdempotencyKey(context.req.header("idempotency-key")),
+      Number(body.expectedVersion), body.result as Record<string, unknown>,
+    );
+    return context.json({ task });
+  });
+
+  app.post("/v1/tasks/:id/fail", async (context) => {
+    const body = await readJsonObject(context);
+    if (!Number.isInteger(body.expectedVersion)) throw new AppError(400, "invalid_version", "expectedVersion is required");
+    if (!Object.hasOwn(body, "error")) throw new AppError(400, "invalid_error", "error is required");
+    const task = await dependencies.service.fail(
+      context.get("identity"), context.req.param("id"), requiredIdempotencyKey(context.req.header("idempotency-key")),
+      Number(body.expectedVersion), body.error as Record<string, unknown>,
+    );
+    return context.json({ task });
+  });
+
+  app.notFound((context) => context.json({ error: { code: "not_found", message: "Route was not found" } }, 404));
+  app.onError((error, context) => {
+    if (error instanceof AppError) {
+      return context.json({ error: { code: error.code, message: error.message } }, error.status as ContentfulStatusCode);
+    }
+    if (error instanceof SyntaxError) {
+      return context.json({ error: { code: "invalid_json", message: "Request body must be valid JSON" } }, 400);
+    }
+    console.error("request failed", error);
+    return context.json({ error: { code: "internal_error", message: "Request failed" } }, 500);
+  });
+  return app;
+}
+
+export function createNodeServer(app: Hono<any>, dependencies: AppDependencies) {
+  const honoListener = getRequestListener(app.fetch);
+  const authenticate = createAuthenticator(dependencies.config, dependencies.repository);
+  return createServer((request, response) => {
+    const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
+    if (url.pathname === "/mcp") {
+      void handleMcpRequest(request, response, authenticate, dependencies).catch((error: unknown) => {
+        sendNodeError(response, error);
+      });
+      return;
+    }
+    void honoListener(request, response);
+  });
+}
+
+async function handleMcpRequest(
+  request: IncomingMessage,
+  response: ServerResponse,
+  authenticate: (request: Request) => Promise<Identity>,
+  dependencies: AppDependencies,
+): Promise<void> {
+  const requestUrl = new URL(request.url ?? "/mcp", `http://${request.headers.host ?? "localhost"}`);
+  const requestBody = request.method === "POST" ? await readNodeBody(request, 1_048_576) : Buffer.alloc(0);
+  const headers = nodeHeaders(request);
+  const method = request.method ?? "GET";
+  const authRequest = new Request(requestUrl, {
+    method,
+    headers,
+    ...(method === "POST" ? { body: new Uint8Array(requestBody) } : {}),
+  });
+  assertAllowedOrigin(authRequest, dependencies.config);
+  const identity = await authenticate(authRequest);
+  let parsedBody: unknown;
+  if (request.method === "POST" && requestBody.length > 0) {
+    try {
+      parsedBody = JSON.parse(requestBody.toString("utf8"));
+    } catch {
+      throw new AppError(400, "invalid_json", "MCP request body must be valid JSON");
+    }
+  }
+  const server = createMcpServer(dependencies.service, identity);
+  const transportOptions = { sessionIdGenerator: undefined, enableJsonResponse: true } as unknown as StreamableHTTPServerTransportOptions;
+  const transport = new StreamableHTTPServerTransport(transportOptions);
+  await server.connect(transport);
+  await transport.handleRequest(request, response, parsedBody);
+}
+
+function createMcpServer(service: TaskService, identity: Identity): McpServer {
+  const server = new McpServer({ name: "agent-hub", version: "0.1.0" });
+  const stateSchema = z.enum(TASK_STATES).optional();
+  server.tool("tasks_list", "List this owner's tasks, optionally filtered by state.", {
+    state: stateSchema,
+    limit: z.number().int().min(1).max(100).optional(),
+  }, async ({ state, limit }) => toolResult(async () => service.list(identity, state, limit ?? 50)));
+  server.tool("task_submit", "Create an idempotent task for an allowlisted agent.", {
+    input: z.record(z.string(), z.unknown()),
+    idempotencyKey: z.string().min(1).max(200),
+    assignee: z.string().nullable().optional(),
+    deadline: z.string().nullable().optional(),
+    parentTaskId: z.string().uuid().nullable().optional(),
+    correlationId: z.string().uuid().optional(),
+  }, async (input) => toolResult(async () => service.submit(identity, {
+    input: input.input,
+    idempotencyKey: input.idempotencyKey,
+    ...(input.assignee === undefined ? {} : { assignee: input.assignee }),
+    ...(input.deadline === undefined ? {} : { deadline: input.deadline }),
+    ...(input.parentTaskId === undefined ? {} : { parentTaskId: input.parentTaskId }),
+    ...(input.correlationId === undefined ? {} : { correlationId: input.correlationId }),
+  })));
+  server.tool("task_claim", "Claim one queued task for the authenticated agent.", {
+    taskId: z.string().uuid(),
+    idempotencyKey: z.string().min(1).max(200),
+    leaseSeconds: z.number().int().min(30).max(3600).optional(),
+  }, async ({ taskId, idempotencyKey, leaseSeconds }) => toolResult(async () => service.claim(identity, taskId, idempotencyKey, leaseSeconds ?? 120)));
+  server.tool("task_complete", "Complete a currently claimed task using optimistic version checking.", {
+    taskId: z.string().uuid(),
+    idempotencyKey: z.string().min(1).max(200),
+    expectedVersion: z.number().int().min(1),
+    result: z.record(z.string(), z.unknown()),
+  }, async ({ taskId, idempotencyKey, expectedVersion, result }) => toolResult(async () => service.complete(identity, taskId, idempotencyKey, expectedVersion, result)));
+  server.tool("task_fail", "Mark a currently claimed task failed using optimistic version checking.", {
+    taskId: z.string().uuid(),
+    idempotencyKey: z.string().min(1).max(200),
+    expectedVersion: z.number().int().min(1),
+    error: z.record(z.string(), z.unknown()),
+  }, async ({ taskId, idempotencyKey, expectedVersion, error }) => toolResult(async () => service.fail(identity, taskId, idempotencyKey, expectedVersion, error)));
+  return server;
+}
+
+async function toolResult<T>(action: () => Promise<T>) {
+  try {
+    const value = await action();
+    return { content: [{ type: "text" as const, text: JSON.stringify(value) }] };
+  } catch (error) {
+    const code = error instanceof AppError ? error.code : "internal_error";
+    const message = error instanceof Error ? error.message : "Request failed";
+    return { isError: true, content: [{ type: "text" as const, text: JSON.stringify({ error: { code, message } }) }] };
+  }
+}
+
+async function readJsonObject(context: Context, allowEmpty = false): Promise<Record<string, unknown>> {
+  if (allowEmpty && !context.req.header("content-length") && !context.req.header("transfer-encoding")) return {};
+  let value: unknown;
+  try {
+    value = await context.req.json();
+  } catch {
+    throw new AppError(400, "invalid_json", "Request body must be valid JSON");
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new AppError(400, "invalid_body", "Request body must be a JSON object");
+  return value as Record<string, unknown>;
+}
+
+function requiredIdempotencyKey(value: string | undefined): string {
+  if (!value) throw new AppError(400, "missing_idempotency_key", "Idempotency-Key header is required");
+  return value;
+}
+
+async function readNodeBody(request: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of request) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    size += buffer.length;
+    if (size > maxBytes) throw new AppError(413, "body_too_large", "MCP request body exceeds 1 MiB");
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks);
+}
+
+function nodeHeaders(request: IncomingMessage): Headers {
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(request.headers)) {
+    if (value === undefined) continue;
+    headers.set(name, Array.isArray(value) ? value.join(", ") : value);
+  }
+  return headers;
+}
+
+function sendNodeError(response: ServerResponse, error: unknown): void {
+  if (response.headersSent) {
+    response.destroy(error instanceof Error ? error : undefined);
+    return;
+  }
+  const appError = error instanceof AppError ? error : new AppError(500, "internal_error", "Request failed");
+  if (!(error instanceof AppError)) console.error("MCP request failed", error);
+  response.statusCode = appError.status;
+  response.setHeader("content-type", "application/json");
+  response.end(JSON.stringify({ error: { code: appError.code, message: appError.message } }));
+}
