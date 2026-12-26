@@ -1,0 +1,10 @@
+.git
+.github
+.env
+.dev.vars
+node_modules
+worker/node_modules
+worker/.wrangler
+dist
+coverage
+*.log

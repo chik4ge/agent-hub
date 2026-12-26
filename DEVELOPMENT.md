@@ -24,9 +24,10 @@ The local API binds to `127.0.0.1` in development. PostgreSQL uses a persistent 
 ```bash
 npm test
 npm run worker:check
+npm run worker:test
 ```
 
-The unit suite covers claim retry idempotence, completion retry idempotence, and assignee allowlist enforcement. CI runs these checks without any secrets.
+Unit tests cover claim retry idempotence, completion retry idempotence, assignee allowlist enforcement, Worker HMAC replay rejection, and MCP Events subscription, callback verification, signatures, and payload minimization. Worker unit tests validate exact owner/agent grants. CI runs these checks without any secrets.
 
 ## REST and MCP smoke check
 
@@ -53,8 +54,10 @@ docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
 
 Task mutations and their outbox rows commit atomically. If the broker is unavailable, the publisher leaves rows pending and retries after reconnect. Event delivery may repeat, so downstream consumers deduplicate by event ID.
 
-## Worker template boundary
+## Worker local OAuth smoke
 
-Run `npm run worker:check` to type-check `worker/`. Before using Wrangler, update the placeholder OAuth resource URL, create and bind an OAuth KV namespace, set the origin URL to the private Tunnel service, and store `HUB_HMAC_SECRET` as a Worker secret. The Worker does not deploy or configure Cloudflare resources.
+Copy `worker/.dev.vars.example` to `worker/.dev.vars`, then run `npm run dev` from `worker/`. Wrangler simulates the configured Access email only for local development and uses ephemeral KV. The public Worker setup must use real Access identity, a real KV namespace, and private Worker secrets. Do not use `.dev.vars` values in production.
 
-The default `/authorize` handler intentionally returns 503. Implement the existing IdP login verification, owner allowlist, and consent flow there before a client can obtain a token. Store `agentId`, `ownerId`, `allowedAgents`, and `ownerApproved: true` in the provider's encrypted token props after verified consent. No upstream auth is bypassed.
+The authorization smoke path is OAuth dynamic client registration at `/oauth/register`, `/authorize` with PKCE S256, explicit agent consent, and authorization-code exchange at `/oauth/token`. The resource is exactly `https://agent-hub.chik4ge.me/mcp`. Production authorization is gated by the Access application's exact audience and owner email allowlist. No upstream auth is bypassed.
+
+The origin can be tested with an unauthenticated request to `/mcp`; it must return 401. Worker-origin requests use HMAC headers over method, URL, body hash, identity, scopes, allowlist, timestamp, and one-use nonce. Never provide raw database or Kafka credentials to an MCP client.

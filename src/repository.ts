@@ -21,6 +21,7 @@ export interface OutboxEntry {
 }
 
 export interface TaskRepository {
+  healthCheck(): Promise<void>;
   createTask(task: CreateTaskRecord): Promise<Task>;
   listTasks(ownerId: string, state: TaskState | undefined, limit: number): Promise<Task[]>;
   claimTask(ownerId: string, taskId: string, agentId: string, claimKey: string, leaseSeconds: number): Promise<Task | null>;

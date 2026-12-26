@@ -1,0 +1,4 @@
+AGENT_GRANTS_JSON={"owner@example.test":{"ownerId":"local","agents":{"owner":{"allowedAgents":["owner","meme","mozuku","pi"],"scopes":["tasks:read","tasks:submit","tasks:claim","tasks:complete"]},"meme":{"allowedAgents":["meme","mozuku","pi"],"scopes":["tasks:read","tasks:submit","tasks:claim","tasks:complete"]},"mozuku":{"allowedAgents":["mozuku","meme","pi"],"scopes":["tasks:read","tasks:submit","tasks:claim","tasks:complete"]},"pi":{"allowedAgents":["pi","meme","mozuku"],"scopes":["tasks:read","tasks:claim","tasks:complete"]}}}}
+HUB_HMAC_SECRET=local-only-replace-with-random-development-value
+AGENT_HUB_ORIGIN=http://127.0.0.1:8788
+ACCESS_APP_AUD=agent-hub-local-access

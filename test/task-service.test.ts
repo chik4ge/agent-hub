@@ -13,6 +13,8 @@ class MemoryRepository implements TaskRepository {
   readonly claimKeys = new Map<string, string>();
   readonly terminalKeys = new Map<string, { key: string; actor: string; state: "completed" | "failed" }>();
 
+  async healthCheck(): Promise<void> {}
+
   async createTask(input: CreateTaskRecord): Promise<Task> {
     const existing = [...this.tasks.values()].find((task) => task.ownerId === input.ownerId && task.origin === input.origin && task.idempotencyKey === input.idempotencyKey);
     if (existing) {
@@ -171,4 +173,16 @@ test("Worker HMAC verifies request content and rejects nonce replay", async () =
   assert.equal(identity.agentId, agentId);
   assert.deepEqual(identity.scopes, ["tasks:claim", "tasks:read"]);
   await assert.rejects(authenticateWorkerRequest(request, secret, repository), (error: unknown) => error instanceof AppError && error.code === "replayed_worker_assertion");
+});
+
+test("origin authentication rejects a direct MCP request without a Worker assertion", async () => {
+  const request = new Request("https://agent-hub-origin.example/mcp", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+  });
+  await assert.rejects(
+    authenticateWorkerRequest(request, "test-only-worker-secret-long-enough-for-hmac", new MemoryRepository()),
+    (error: unknown) => error instanceof AppError && error.status === 401 && error.code === "invalid_worker_assertion",
+  );
 });

@@ -8,10 +8,11 @@
 - task owner、origin、assignee、deadline、lease、version、idempotency key、parent/correlation ID、監査イベント
 - 重複 claim と complete の再試行に対する冪等性
 - PostgreSQL outbox から Kafka への at-least-once 配信
+- MCP Events の task.changed webhook、challenge 検証、署名、重複配送耐性、期限付き subscription
 - ローカル bearer token 認証と Worker から origin への HMAC 認証
-- Cloudflare Worker の OAuth Provider 設定テンプレート
+- Cloudflare Worker の OAuth Provider、Access identity、owner/agent 別同意、PKCE、resource audience 検証
 
-Cloudflare の `/authorize` は既存 IdP 検証と owner 同意を結線するまで 503 を返します。OAuth token が発行されない状態にしてあり、ログインや同意を代替するものではありません。Worker のリソース URL と KV namespace ID も環境に合わせて設定してください。
+Worker は `/authorize` で Cloudflare Access の audience と署名済み identity を検証し、`AGENT_GRANTS_JSON` に完全一致するメールだけに owner 同意画面を出します。`/mcp` は OAuth resource audience を検証してから、DB/Kafka の資格情報を持たない HMAC assertion を origin に送ります。Cloudflare の Access、KV、DNS、Tunnel はアカウント側で別途設定します。
 
 ## 技術選択
 
@@ -86,9 +87,9 @@ If `KAFKA_BROKERS` is empty, the API still works and outbox rows remain pending 
 
 ## OAuth Worker
 
-`worker/` pins `@cloudflare/workers-oauth-provider` 1.5.0 and uses 1 hour access tokens, 30 day refresh token lifetime, and a 30 day sliding idle lifetime. Its protected MCP route validates the OAuth token and forwards only signed agent context to the origin. The Worker does not receive DB/Kafka credentials.
+`worker/` pins `@cloudflare/workers-oauth-provider` 1.5.0 and uses 1 hour access tokens, a 30 day refresh token lifetime, and a 30 day sliding idle lifetime. It supports CIMD and Dynamic Client Registration, PKCE S256, exact `https://agent-hub.chik4ge.me/mcp` audience binding, token refresh rotation, and revocation through the provider. Its protected MCP route forwards only signed owner/agent context to the origin. The Worker does not receive DB/Kafka credentials.
 
-Before a real deployment, set the canonical `resourceUrl` in `worker/src/index.ts`, configure the KV namespace, bind `HUB_HMAC_SECRET`, set the origin to the private Tunnel endpoint, and implement the existing IdP plus owner consent path in `defaultHandler`. Deployments, Tunnel publication, DNS, Access policy, and production secrets are outside this MVP.
+See [worker/README.md](worker/README.md) for the Cloudflare resources, variables, secret names, free-tier limits, and dashboard steps. Create and bind the OAuth KV namespace, set `ACCESS_APP_AUD`, `AGENT_HUB_ORIGIN`, `HUB_HMAC_SECRET`, and `AGENT_GRANTS_JSON`, then deploy only after the internal K8s origin is healthy. Secrets belong in 1Password and Worker secrets, never in Git or chat.
 
 The lifetime options follow the provider's [token and client lifetime documentation](https://github.com/cloudflare/workers-oauth-provider/blob/main/docs/advanced-configuration.md#token-and-client-lifetimes). The MCP route uses the official TypeScript SDK's stateless [Streamable HTTP transport](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports).
 
@@ -97,9 +98,10 @@ The lifetime options follow the provider's [token and client lifetime documentat
 ```bash
 npm test
 npm run worker:check
+npm run worker:test
 ```
 
-CI runs the unit tests and Worker type check without credentials. The Compose-backed REST/MCP/outbox smoke check is documented in [DEVELOPMENT.md](DEVELOPMENT.md).
+CI runs the unit tests and Worker type checks without credentials. The Compose-backed REST/MCP/outbox smoke check is documented in [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ## Design
 

@@ -34,6 +34,10 @@ export class PostgresTaskRepository implements TaskRepository {
 
   constructor(private readonly sql: Sql, private readonly topic: string) {}
 
+  async healthCheck(): Promise<void> {
+    await this.sql`SELECT 1`;
+  }
+
   async createTask(task: CreateTaskRecord): Promise<Task> {
     return this.sql.begin(async (tx) => {
       if (task.parentTaskId) {

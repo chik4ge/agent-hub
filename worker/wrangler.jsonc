@@ -4,8 +4,16 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-26",
   "compatibility_flags": ["global_fetch_strictly_public"],
+  "workers_dev": false,
   "vars": {
-    "AGENT_HUB_ORIGIN": "http://127.0.0.1:8788"
+    "AGENT_HUB_ORIGIN": "https://agent-hub-origin.chik4ge.me",
+    "ACCESS_APP_AUD": "replace-after-creating-the-authorize-access-app"
+  },
+  "access": {
+    "dev": {
+      "aud": "agent-hub-local-access",
+      "identity": { "email": "owner@example.test" }
+    }
   },
   "kv_namespaces": [
     {

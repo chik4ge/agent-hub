@@ -1,7 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import postgres from "postgres";
 
-const databaseUrl = process.env.DATABASE_URL;
+const databaseUrl = process.env.DATABASE_URL ?? databaseUrlFromEnvironment(process.env);
 if (!databaseUrl) {
   throw new Error("DATABASE_URL is required");
 }
@@ -30,4 +30,13 @@ try {
   for (const name of applied) process.stdout.write(`Applied migrations/${name}\n`);
 } finally {
   await sql.end();
+}
+
+function databaseUrlFromEnvironment(env) {
+  const host = env.DATABASE_HOST ?? "localhost";
+  const database = env.DATABASE_NAME ?? "agent_hub";
+  const user = env.DATABASE_USER ?? (env.NODE_ENV === "production" ? "" : "agent_hub");
+  const password = env.DATABASE_PASSWORD ?? (env.NODE_ENV === "production" ? "" : "agent_hub_dev");
+  if (!user || !password) throw new Error("DATABASE_PASSWORD and DATABASE_USER are required when DATABASE_URL is not set");
+  return `postgres://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${host}:5432/${encodeURIComponent(database)}`;
 }

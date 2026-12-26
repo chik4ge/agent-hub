@@ -12,12 +12,14 @@
     "start": "node --env-file-if-exists=.env dist/src/server.js",
     "dev": "node --env-file-if-exists=.env --import tsx --watch src/server.ts",
     "db:migrate": "node --env-file-if-exists=.env scripts/migrate.mjs",
-    "worker:check": "npm --prefix worker run check"
+    "worker:check": "npm --prefix worker run check",
+    "worker:test": "npm --prefix worker test"
   },
   "dependencies": {
     "@hono/node-server": "2.2.0",
     "@modelcontextprotocol/sdk": "1.32.3",
     "hono": "5.0.6",
+    "ipaddr.js": "1.9.1",
     "kafkajs": "2.2.4",
     "postgres": "4.4.0",
     "zod": "4.6.7"

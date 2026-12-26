@@ -10,6 +10,7 @@ import { assertAllowedOrigin, type Config } from "./config.js";
 import type { TaskRepository } from "./repository.js";
 import { createAuthenticator } from "./security.js";
 import { TaskService, type SubmitTaskInput } from "./service.js";
+import { EventSubscriptionService, McpEventError } from "./mcp-events.js";
 
 interface AppVariables {
   identity: Identity;
@@ -19,6 +20,7 @@ interface AppDependencies {
   config: Config;
   repository: TaskRepository;
   service: TaskService;
+  eventService: EventSubscriptionService;
 }
 
 export function createApp(dependencies: AppDependencies): Hono<{ Variables: AppVariables }> {
@@ -26,6 +28,14 @@ export function createApp(dependencies: AppDependencies): Hono<{ Variables: AppV
   const authenticate = createAuthenticator(dependencies.config, dependencies.repository);
 
   app.get("/healthz", (context) => context.json({ ok: true, service: "agent-hub" }));
+  app.get("/readyz", async (context) => {
+    try {
+      await dependencies.repository.healthCheck();
+      return context.json({ ok: true, service: "agent-hub" });
+    } catch {
+      return context.json({ ok: false, service: "agent-hub" }, 503);
+    }
+  });
   app.use("/v1/*", async (context, next) => {
     assertAllowedOrigin(context.req.raw, dependencies.config);
     context.set("identity", await authenticate(context.req.raw));
@@ -159,11 +169,77 @@ async function handleMcpRequest(
       throw new AppError(400, "invalid_json", "MCP request body must be valid JSON");
     }
   }
+  if (isJsonRpcRequest(parsedBody) && parsedBody.method === "initialize") {
+    const requestedVersion = isRecord(parsedBody.params) && typeof parsedBody.params.protocolVersion === "string"
+      ? parsedBody.params.protocolVersion
+      : "2025-06-18";
+    const protocolVersion = ["2025-06-18", "2025-03-26"].includes(requestedVersion) ? requestedVersion : "2025-06-18";
+    response.writeHead(200, {
+      "content-type": "application/json",
+      "mcp-protocol-version": protocolVersion,
+      "cache-control": "no-store",
+    });
+    response.end(JSON.stringify({
+      jsonrpc: "2.0",
+      id: parsedBody.id,
+      result: {
+        protocolVersion,
+        capabilities: { tools: {}, events: {} },
+        serverInfo: { name: "agent-hub", version: "0.2.0" },
+      },
+    }));
+    return;
+  }
+  if (isJsonRpcRequest(parsedBody) && parsedBody.method.startsWith("events/")) {
+    await handleEventMethod(parsedBody, identity, dependencies.eventService, response);
+    return;
+  }
   const server = createMcpServer(dependencies.service, identity);
   const transportOptions = { sessionIdGenerator: undefined, enableJsonResponse: true } as unknown as StreamableHTTPServerTransportOptions;
   const transport = new StreamableHTTPServerTransport(transportOptions);
   await server.connect(transport);
   await transport.handleRequest(request, response, parsedBody);
+}
+
+async function handleEventMethod(
+  request: Record<string, unknown>,
+  identity: Identity,
+  eventService: EventSubscriptionService,
+  response: ServerResponse,
+): Promise<void> {
+  const method = request.method;
+  try {
+    let result: Record<string, unknown>;
+    if (method === "events/list") result = eventService.list(identity);
+    else if (method === "events/subscribe") result = await eventService.subscribe(identity, request.params);
+    else if (method === "events/unsubscribe") result = await eventService.unsubscribe(identity, request.params);
+    else {
+      sendJsonRpc(response, { jsonrpc: "2.0", id: request.id, error: { code: -32601, message: "Method not found" } });
+      return;
+    }
+    sendJsonRpc(response, { jsonrpc: "2.0", id: request.id, result });
+  } catch (error) {
+    if (error instanceof McpEventError) {
+      sendJsonRpc(response, { jsonrpc: "2.0", id: request.id, error: { code: error.code, message: error.message, ...(error.data ? { data: error.data } : {}) } });
+      return;
+    }
+    const code = error instanceof AppError ? (error.status === 403 ? -32003 : -32603) : -32603;
+    const message = error instanceof AppError ? error.message : "Event request failed";
+    sendJsonRpc(response, { jsonrpc: "2.0", id: request.id, error: { code, message } });
+  }
+}
+
+function sendJsonRpc(response: ServerResponse, payload: Record<string, unknown>): void {
+  response.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+  response.end(JSON.stringify(payload));
+}
+
+function isJsonRpcRequest(value: unknown): value is Record<string, any> {
+  return isRecord(value) && value.jsonrpc === "2.0" && Object.hasOwn(value, "id") && typeof value.method === "string";
+}
+
+function isRecord(value: unknown): value is Record<string, any> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function createMcpServer(service: TaskService, identity: Identity): McpServer {

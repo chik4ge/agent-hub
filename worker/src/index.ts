@@ -1,9 +1,20 @@
-import { OAuthProvider, type OAuthResourceContext } from "@cloudflare/workers-oauth-provider";
+import {
+  AuthorizationError,
+  CimdFetchError,
+  OAuthProvider,
+  type ConsentDescription,
+  type OAuthHelpers,
+  type OAuthResourceContext,
+} from "@cloudflare/workers-oauth-provider";
+import { isIdentityId as isValidIdentityId, normalizeEmail, parseOwnerGrants, type OwnerGrant } from "./grants.js";
 
 interface Env {
   OAUTH_KV: KVNamespace;
+  OAUTH_PROVIDER: OAuthHelpers;
   AGENT_HUB_ORIGIN: string;
   HUB_HMAC_SECRET: string;
+  AGENT_GRANTS_JSON: string;
+  ACCESS_APP_AUD: string;
 }
 
 interface AgentAuthProps {
@@ -13,7 +24,7 @@ interface AgentAuthProps {
   ownerApproved: boolean;
 }
 
-const resourceUrl = "https://agent-hub.example.invalid/mcp";
+const resourceUrl = "https://agent-hub.chik4ge.me/mcp";
 const issuerUrl = new URL(resourceUrl).origin;
 const supportedScopes = ["tasks:read", "tasks:submit", "tasks:claim", "tasks:complete", "offline_access"];
 
@@ -23,9 +34,7 @@ const mcpHandler = {
   },
 };
 
-const defaultHandler: ExportedHandler<Env> = {
-  fetch: authorizationNotConfigured,
-};
+const defaultHandler: ExportedHandler<Env> = { fetch: authorizationHandler };
 
 const provider = new OAuthProvider<Env>({
   apiRoute: "/mcp",
@@ -33,6 +42,8 @@ const provider = new OAuthProvider<Env>({
   defaultHandler,
   authorizeEndpoint: "/authorize",
   tokenEndpoint: "/oauth/token",
+  clientRegistrationEndpoint: "/oauth/register",
+  clientRegistrationTTL: 30 * 86400,
   scopesSupported: supportedScopes,
   requiredScopes: ["tasks:read"],
   resourceMetadata: {
@@ -47,11 +58,119 @@ const provider = new OAuthProvider<Env>({
 
 export default provider;
 
-async function authorizationNotConfigured(): Promise<Response> {
-  return Response.json({
-    error: "authorization_ui_not_configured",
-    message: "Connect this endpoint to the existing IdP, verify the owner allowlist, and add the consent flow before issuing tokens.",
-  }, { status: 503 });
+async function authorizationHandler(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
+  const url = new URL(request.url);
+  if (url.pathname !== "/authorize") return new Response("Not found", { status: 404 });
+  if (request.method !== "GET" && request.method !== "POST") {
+    return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, POST" } });
+  }
+  const email = await accessEmail(context, env.ACCESS_APP_AUD);
+  if (!email) return new Response("Sign in through the configured Cloudflare Access policy.", { status: 403 });
+  let ownerGrant: OwnerGrant | undefined;
+  try {
+    ownerGrant = parseOwnerGrants(env.AGENT_GRANTS_JSON)[email];
+  } catch {
+    return new Response("Authorization is not configured for this owner.", { status: 503 });
+  }
+  if (!ownerGrant) return new Response("This identity is not allowed to authorize Agent Hub.", { status: 403 });
+
+  const oauth = env.OAUTH_PROVIDER;
+  if (request.method === "GET") {
+    try {
+      const authRequest = await oauth.parseAuthRequest(request);
+      const details = await oauth.describeConsent(authRequest);
+      const consent = await oauth.beginConsent(authRequest);
+      consent.headers.set("Content-Type", "text/html; charset=utf-8");
+      consent.headers.set("Cache-Control", "no-store");
+      return new Response(renderConsentPage(details, consent.handle, email, ownerGrant), { headers: consent.headers });
+    } catch (error) {
+      return authorizationErrorResponse(error);
+    }
+  }
+
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    return new Response("Invalid consent form.", { status: 400 });
+  }
+  const postedEmail = normalizeEmail(String(form.get("email") ?? ""));
+  const handle = String(form.get("handle") ?? "");
+  if (!handle || postedEmail !== email) return new Response("This authorization form is invalid or expired.", { status: 400 });
+  try {
+    if (form.get("decision") !== "approve") {
+      const denied = await oauth.denyConsent(request, handle);
+      return new Response(null, { status: 302, headers: denied.headers });
+    }
+    const agentId = String(form.get("agentId") ?? "");
+    const agentGrant = ownerGrant.agents[agentId];
+    if (!agentGrant) return new Response("This agent is not allowed for the signed-in owner.", { status: 403 });
+    const selectedScopes = [...new Set(form.getAll("scope").map(String))];
+    const allowedScopes = new Set([...agentGrant.scopes, "offline_access"]);
+    if (selectedScopes.length === 0 || !selectedScopes.includes("tasks:read")) {
+      return new Response("The selected agent needs the tasks:read scope.", { status: 400 });
+    }
+    if (selectedScopes.some((scope) => !allowedScopes.has(scope))) {
+      return new Response("The selected scope is not allowed for this agent.", { status: 400 });
+    }
+    const approved = await oauth.approveConsent(request, handle, { scope: selectedScopes });
+    const { redirectTo } = await oauth.completeAuthorization({
+      request: approved.request,
+      userId: oauthSubject(ownerGrant.ownerId, agentId),
+      metadata: {},
+      scope: approved.request.scope,
+      props: {
+        ownerId: ownerGrant.ownerId,
+        agentId,
+        allowedAgents: agentGrant.allowedAgents,
+        ownerApproved: true,
+      },
+    });
+    approved.headers.set("Location", redirectTo);
+    approved.headers.set("Cache-Control", "no-store");
+    return new Response(null, { status: 302, headers: approved.headers });
+  } catch (error) {
+    return authorizationErrorResponse(error);
+  }
+}
+
+async function accessEmail(context: ExecutionContext, expectedAudience: string): Promise<string | null> {
+  if (!context.access || !expectedAudience || context.access.aud !== expectedAudience) return null;
+  const identity = await context.access.getIdentity();
+  return typeof identity?.email === "string" ? normalizeEmail(identity.email) : null;
+}
+
+function renderConsentPage(details: ConsentDescription, handle: string, email: string, owner: OwnerGrant): string {
+  const agents = Object.entries(owner.agents).map(([agentId, grant]) => {
+    const label = `${agentId} — ${grant.scopes.join(", ") || "no task scopes"}`;
+    return `<option value="${escapeHtml(agentId)}">${escapeHtml(label)}</option>`;
+  }).join("");
+  const requested = details.scope;
+  const scopes = requested.map((scope) => {
+    const allowed = Object.values(owner.agents).some((agent) => agent.scopes.includes(scope)) || scope === "offline_access";
+    return `<label><input type="checkbox" name="scope" value="${escapeHtml(scope)}"${allowed ? " checked" : " disabled"}> ${escapeHtml(scope)}${allowed ? "" : " (not granted to any configured agent)"}</label>`;
+  }).join("<br>");
+  const clientDomain = details.clientDomain
+    ? `Published by <strong>${escapeHtml(details.clientDomain)}</strong>.`
+    : "The client registered itself; its name is not verified.";
+  return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize Agent Hub</title><body><main><h1>Authorize ${escapeHtml(details.clientName)}</h1><p>${clientDomain} Tokens will be sent to <strong>${escapeHtml(details.redirectHost)}</strong>.</p>${details.redirectIsLoopback ? "<p><strong>This sends access to an app on this computer.</strong> Continue only if you just started the authorization.</p>" : ""}<p>Signed in as <strong>${escapeHtml(email)}</strong>. Choose the agent identity this client may use.</p><form method="post"><input type="hidden" name="handle" value="${escapeHtml(handle)}"><input type="hidden" name="email" value="${escapeHtml(email)}"><label for="agentId">Agent identity</label><select id="agentId" name="agentId" required>${agents}</select><fieldset><legend>Requested scopes</legend>${scopes}</fieldset><p><button name="decision" value="approve">Allow</button> <button name="decision" value="deny">Deny</button></p></form></main></body></html>`;
+}
+
+function authorizationErrorResponse(error: unknown): Response {
+  if (error instanceof AuthorizationError && error.redirectTo) return Response.redirect(error.redirectTo, 302);
+  if (error instanceof AuthorizationError) return new Response(escapeHtml(error.description), { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
+  if (error instanceof CimdFetchError) return new Response("The OAuth client metadata could not be verified.", { status: 400, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
+  throw error;
+}
+
+function oauthSubject(ownerId: string, agentId: string): string {
+  const value = new TextEncoder().encode(`${ownerId}\u0000${agentId}`);
+  const bytes = Array.from(value, (byte) => String.fromCharCode(byte)).join("");
+  return `agent_${btoa(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "")}`;
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (character) => `&#${character.charCodeAt(0)};`);
 }
 
 async function proxyMcpRequest(request: Request, env: Env, context: OAuthResourceContext<AgentAuthProps>): Promise<Response> {
@@ -59,15 +178,24 @@ async function proxyMcpRequest(request: Request, env: Env, context: OAuthResourc
     return Response.json({ error: "origin_not_configured" }, { status: 503 });
   }
   const props = context.props as Partial<AgentAuthProps> | null;
-  if (!props || props.ownerApproved !== true || !isIdentityId(props.agentId) || !isIdentityId(props.ownerId)
-      || !Array.isArray(props.allowedAgents) || !props.allowedAgents.every(isIdentityId)) {
+  if (!props || props.ownerApproved !== true || !isValidIdentityId(props.agentId) || !isValidIdentityId(props.ownerId)
+      || !Array.isArray(props.allowedAgents) || !props.allowedAgents.every(isValidIdentityId)) {
     return Response.json({ error: "invalid_agent_grant" }, { status: 403 });
   }
   const scopes = readScopes(context.auth?.scope).filter((scope) => supportedScopes.includes(scope));
   if (!scopes.includes("tasks:read")) return Response.json({ error: "insufficient_scope" }, { status: 403 });
   const allowedAgents = props.allowedAgents.filter((value): value is string => typeof value === "string");
   const requestUrl = new URL(request.url);
-  const originUrl = new URL(env.AGENT_HUB_ORIGIN);
+  let originUrl: URL;
+  try {
+    originUrl = new URL(env.AGENT_HUB_ORIGIN);
+  } catch {
+    return Response.json({ error: "origin_not_configured" }, { status: 503 });
+  }
+  if (originUrl.username || originUrl.password || originUrl.search || originUrl.hash
+      || (originUrl.protocol !== "https:" && !isLoopbackHost(originUrl.hostname))) {
+    return Response.json({ error: "origin_not_configured" }, { status: 503 });
+  }
   const targetUrl = new URL(`${requestUrl.pathname}${requestUrl.search}`, originUrl);
   const body = new Uint8Array(await request.clone().arrayBuffer());
   const bodyHash = await sha256Hex(body);
@@ -95,6 +223,9 @@ async function proxyMcpRequest(request: Request, env: Env, context: OAuthResourc
   const init: RequestInit = { method: request.method, headers, redirect: "manual" };
   if (request.method !== "GET" && request.method !== "HEAD") init.body = body;
   const upstream = await fetch(new Request(targetUrl, init));
+  if (upstream.status >= 300 && upstream.status < 400) {
+    return Response.json({ error: "origin_redirect_not_allowed" }, { status: 502 });
+  }
   return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: upstream.headers });
 }
 
@@ -104,8 +235,8 @@ function readScopes(value: unknown): string[] {
   return [];
 }
 
-function isIdentityId(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9_.:-]{1,128}$/.test(value);
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
 }
 
 async function sha256Hex(value: Uint8Array): Promise<string> {

@@ -9,6 +9,7 @@ export interface Config {
   authMode: AuthMode;
   devTokens: Map<string, { agentId: string; ownerId: string; scopes: string[]; allowedAgents: string[] }>;
   workerHmacSecret: string;
+  eventSubscriptionEncryptionKey: string;
   allowedOrigins: Set<string>;
   kafkaBrokers: string[];
   kafkaTopic: string;
@@ -27,19 +28,33 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (authMode === "worker-hmac" && Buffer.byteLength(workerHmacSecret, "utf8") < 32) {
     throw new Error("WORKER_HMAC_SECRET must be at least 32 bytes in worker-hmac mode");
   }
+  const eventSubscriptionEncryptionKey = env.EVENT_SUBSCRIPTION_ENCRYPTION_KEY ?? "";
+  if (authMode === "worker-hmac" && Buffer.byteLength(eventSubscriptionEncryptionKey, "utf8") < 32) {
+    throw new Error("EVENT_SUBSCRIPTION_ENCRYPTION_KEY must be at least 32 bytes in worker-hmac mode");
+  }
   const allowedOrigins = new Set((env.ALLOWED_ORIGINS ?? "http://localhost:8788,http://127.0.0.1:8788")
     .split(",").map((entry) => entry.trim()).filter(Boolean));
   return {
     port,
     host: env.HOST ?? (env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1"),
-    databaseUrl: env.DATABASE_URL ?? "postgres://agent_hub:agent_hub_dev@localhost:5432/agent_hub",
+    databaseUrl: env.DATABASE_URL ?? databaseUrlFromEnvironment(env),
     authMode,
     devTokens,
     workerHmacSecret,
+    eventSubscriptionEncryptionKey,
     allowedOrigins,
     kafkaBrokers: (env.KAFKA_BROKERS ?? "").split(",").map((value) => value.trim()).filter(Boolean),
     kafkaTopic: env.KAFKA_TOPIC ?? "agent-hub.task-events",
   };
+}
+
+function databaseUrlFromEnvironment(env: NodeJS.ProcessEnv): string {
+  const host = env.DATABASE_HOST ?? "localhost";
+  const database = env.DATABASE_NAME ?? "agent_hub";
+  const user = env.DATABASE_USER ?? (env.NODE_ENV === "production" ? "" : "agent_hub");
+  const password = env.DATABASE_PASSWORD ?? (env.NODE_ENV === "production" ? "" : "agent_hub_dev");
+  if (!user || !password) throw new Error("DATABASE_PASSWORD and DATABASE_USER are required when DATABASE_URL is not set");
+  return `postgres://${encodeURIComponent(user)}:${encodeURIComponent(password)}@${host}:5432/${encodeURIComponent(database)}`;
 }
 
 function parseDevTokens(raw: string): Config["devTokens"] {
