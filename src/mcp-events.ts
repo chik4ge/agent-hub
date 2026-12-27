@@ -45,6 +45,7 @@ export class EventSubscriptionService {
           type: "object",
           properties: {
             taskId: { type: "string", format: "uuid", description: "Limit notifications to one task owned by this account." },
+            assignee: { type: "string", minLength: 1, maxLength: 128, description: "Match the exact assignee. The value must be in this connection's allowed-agent list." },
             states: { type: "array", items: { type: "string", enum: TASK_STATES }, uniqueItems: true },
           },
           additionalProperties: false,
@@ -73,6 +74,9 @@ export class EventSubscriptionService {
     requireScope(identity, "tasks:read");
     const input = parseSubscribeInput(params);
     if (input.name !== EVENT_NAME) throw invalidParams("Unknown event name");
+    if (input.assignee !== undefined && !identity.allowedAgents.includes(input.assignee)) {
+      throw invalidParams("assignee filter must match an agent allowed by this identity");
+    }
     if (input.taskId && !(await this.repository.taskBelongsToOwner(identity.ownerId, input.taskId))) {
       throw invalidParams("Task filter was not found for this owner");
     }
@@ -198,26 +202,41 @@ export function taskEventEnvelope(event: TaskLifecycleEvent): EventEnvelope {
   };
 }
 
+export function matchesTaskEventFilters(filters: JsonObject, event: TaskLifecycleEvent): boolean {
+  if (filters.taskId !== undefined && filters.taskId !== event.taskId) return false;
+  if (filters.assignee !== undefined && filters.assignee !== event.assignee) return false;
+  if (filters.states !== undefined && (!Array.isArray(filters.states) || !filters.states.includes(event.state))) return false;
+  return true;
+}
+
 export function deterministicSubscriptionId(identity: Identity, callbackUrl: string, filters: JsonObject): string {
   const canonical = canonicalJson(filters);
   const digest = createHash("sha256").update(`${identity.ownerId}\n${identity.agentId}\n${EVENT_NAME}\n${callbackUrl}\n${canonical}`, "utf8").digest("hex");
   return `sub_${digest.slice(0, 40)}`;
 }
 
-function parseSubscribeInput(params: unknown): { name: string; filters: JsonObject; taskId?: string; delivery: { url: unknown; secret: unknown } } {
+function parseSubscribeInput(params: unknown): { name: string; filters: JsonObject; taskId?: string; assignee?: string; delivery: { url: unknown; secret: unknown } } {
   if (!isRecord(params) || params.name !== EVENT_NAME || !isRecord(params.delivery)) throw invalidParams("Event name and webhook delivery are required");
   if (params.delivery.mode !== "webhook") throw invalidParams("Only webhook delivery is supported");
   let filters: JsonObject = {};
   let taskId: string | undefined;
+  let assignee: string | undefined;
   if (params.arguments !== undefined) {
     if (!isRecord(params.arguments) || Buffer.byteLength(JSON.stringify(params.arguments), "utf8") > MAX_EVENT_INPUT_BYTES) throw invalidParams("Event arguments must be a small JSON object");
     const keys = Object.keys(params.arguments);
-    if (keys.some((key) => key !== "taskId" && key !== "states")) throw invalidParams("Unknown event filter");
+    if (keys.some((key) => key !== "taskId" && key !== "assignee" && key !== "states")) throw invalidParams("Unknown event filter");
     filters = {};
     if (params.arguments.taskId !== undefined) {
       if (typeof params.arguments.taskId !== "string" || !isUuid(params.arguments.taskId)) throw invalidParams("taskId must be a UUID");
       taskId = params.arguments.taskId;
       filters.taskId = taskId;
+    }
+    if (params.arguments.assignee !== undefined) {
+      if (typeof params.arguments.assignee !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(params.arguments.assignee)) {
+        throw invalidParams("assignee must be an exact agent identity");
+      }
+      assignee = params.arguments.assignee;
+      filters.assignee = assignee;
     }
     if (params.arguments.states !== undefined) {
       if (!Array.isArray(params.arguments.states) || params.arguments.states.length === 0
@@ -228,7 +247,7 @@ function parseSubscribeInput(params: unknown): { name: string; filters: JsonObje
     }
   }
   if (typeof params.delivery.url !== "string" || typeof params.delivery.secret !== "string") throw invalidParams("Webhook URL and signing secret are required");
-  return { name: EVENT_NAME, filters, ...(taskId ? { taskId } : {}), delivery: { url: params.delivery.url, secret: params.delivery.secret } };
+  return { name: EVENT_NAME, filters, ...(taskId ? { taskId } : {}), ...(assignee !== undefined ? { assignee } : {}), delivery: { url: params.delivery.url, secret: params.delivery.secret } };
 }
 
 function isTaskEvent(value: unknown): value is TaskLifecycleEvent {

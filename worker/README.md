@@ -8,7 +8,7 @@ The Worker is the public OAuth authorization server and MCP edge. The canonical 
 - A custom route or domain for `agent-hub.chik4ge.me/*`. Disable the `workers.dev` route so there is one canonical issuer/resource origin.
 - An origin hostname `agent-hub-origin.chik4ge.me` routed through the existing Cloudflare Tunnel to the Kubernetes `agent-hub` ClusterIP Service on port `8788`. The origin exposes only the API/MCP service; it does not expose PostgreSQL or Kafka.
 - A hostname-based Cloudflare Access application matching `agent-hub.chik4ge.me/authorize*`, with the owner's existing IdP and MFA policy. Do not protect `/mcp`, `/oauth/token`, `/oauth/register`, or OAuth metadata; those routes use OAuth client credentials and bearer tokens. The provider handles RFC 7009 revocation at `/oauth/token`. The Worker checks `ctx.access`, the exact Access application audience, and an exact email-to-agent allowlist before displaying consent.
-- OAuth provider KV storage for registered clients, authorization codes, grants, access tokens, refresh tokens, and revocation state. The provider configuration uses 1 hour access tokens, 30 day absolute and sliding refresh lifetime, and 30 day client-registration expiry.
+- OAuth provider KV storage for registered clients, authorization codes, grants, access tokens, refresh tokens, and revocation state. The provider configuration uses 1 hour access tokens. New grants start with a 30 day refresh lifetime, and each successful refresh slides expiry forward by another 30 days via `refreshTokenIdleTTL`; this is not a 30 day absolute maximum. Client registrations expire after 30 days of inactivity.
 
 ## Variables and secrets
 

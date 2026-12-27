@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Sql } from "postgres";
 import type { EventDeliveryRecord, EventRepository, EventSubscriptionRecord, TaskLifecycleEvent } from "./event-repository.js";
 import type { JsonObject } from "./domain.js";
-import { taskEventEnvelope } from "./mcp-events.js";
+import { matchesTaskEventFilters, taskEventEnvelope } from "./mcp-events.js";
 
 type SubscriptionRow = {
   id: string;
@@ -62,7 +62,7 @@ export class PostgresEventRepository implements EventRepository {
       let inserted = 0;
       for (const subscription of subscriptions) {
         const filters = asJsonObject(subscription.filters);
-        if (!matchesFilters(filters, event)) continue;
+        if (!matchesTaskEventFilters(filters, event)) continue;
         const result = await tx`
           INSERT INTO event_delivery_jobs (id, subscription_id, event_id, event_name, payload)
           VALUES (${randomUUID()}, ${subscription.id}, ${event.id}, ${envelope.name}, ${JSON.stringify(envelope)}::jsonb)
@@ -149,12 +149,6 @@ export class PostgresEventRepository implements EventRepository {
       `;
     });
   }
-}
-
-function matchesFilters(filters: JsonObject, event: TaskLifecycleEvent): boolean {
-  if (filters.taskId !== undefined && filters.taskId !== event.taskId) return false;
-  if (filters.states !== undefined && (!Array.isArray(filters.states) || !filters.states.includes(event.state))) return false;
-  return true;
 }
 
 function asJsonObject(value: JsonObject | string): JsonObject {

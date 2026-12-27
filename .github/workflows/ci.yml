@@ -19,6 +19,59 @@ jobs:
       - run: npm ci --prefix worker
       - run: npm run worker:check
       - run: npm run worker:test
+      - name: Build secret-free Worker upload bundle
+        working-directory: worker
+        env:
+          XDG_CONFIG_HOME: ${{ runner.temp }}/wrangler-config
+          WRANGLER_LOG_PATH: ${{ runner.temp }}/wrangler-logs
+          WRANGLER_SEND_METRICS: "false"
+          WRANGLER_HIDE_BANNER: "true"
+        run: |
+          npx wrangler deploy --dry-run --outdir=.wrangler-upload
+          node --input-type=module <<'NODE'
+          import { createHash } from "node:crypto";
+          import { appendFile, copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+
+          const config = JSON.parse(await readFile("wrangler.jsonc", "utf8"));
+          const entryModule = "index.js";
+          const sourceMap = "index.js.map";
+          const outputPath = `.wrangler-upload/${entryModule}`;
+          const sourceMapPath = `.wrangler-upload/${sourceMap}`;
+          const artifactDir = "worker-upload";
+          const artifactModule = `${artifactDir}/${entryModule}`;
+          const artifactSourceMap = `${artifactDir}/${sourceMap}`;
+          await mkdir(artifactDir, { recursive: true });
+          await copyFile(outputPath, artifactModule);
+          await copyFile(sourceMapPath, artifactSourceMap);
+          const bundle = await readFile(artifactModule);
+          const map = await readFile(artifactSourceMap);
+          const manifest = {
+            workerName: config.name,
+            entryModule,
+            sourceMap,
+            compatibilityDate: config.compatibility_date,
+            compatibilityFlags: config.compatibility_flags ?? [],
+            sizeBytes: bundle.byteLength,
+            sha256: createHash("sha256").update(bundle).digest("hex"),
+            sourceMapSizeBytes: map.byteLength,
+            sourceMapSha256: createHash("sha256").update(map).digest("hex"),
+            sourceCommit: process.env.GITHUB_SHA,
+            dryRun: true,
+          };
+          await writeFile(`${artifactDir}/manifest.json`, `${JSON.stringify(manifest, null, 2)}\n`);
+          await appendFile(process.env.GITHUB_STEP_SUMMARY, `\n### Worker dry-run bundle\n\n\`${JSON.stringify(manifest)}\`\n`);
+          NODE
+      - name: Upload Worker bundle artifact
+        id: upload_worker
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-hub-worker-${{ github.sha }}
+          path: worker/worker-upload/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Record artifact ID
+        run: |
+          echo "Worker bundle artifact ID: ${{ steps.upload_worker.outputs.artifact-id }}" >> "$GITHUB_STEP_SUMMARY"
 
   publish-image:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

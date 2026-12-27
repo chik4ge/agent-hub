@@ -87,7 +87,7 @@ If `KAFKA_BROKERS` is empty, the API still works and outbox rows remain pending 
 
 ## OAuth Worker
 
-`worker/` pins `@cloudflare/workers-oauth-provider` 1.5.0 and uses 1 hour access tokens, a 30 day refresh token lifetime, and a 30 day sliding idle lifetime. It supports CIMD and Dynamic Client Registration, PKCE S256, exact `https://agent-hub.chik4ge.me/mcp` audience binding, token refresh rotation, and revocation through the provider. Its protected MCP route forwards only signed owner/agent context to the origin. The Worker does not receive DB/Kafka credentials.
+`worker/` pins `@cloudflare/workers-oauth-provider` 1.5.0 and uses 1 hour access tokens. New grants start with a 30 day refresh lifetime; each successful refresh slides expiry forward by 30 days through `refreshTokenIdleTTL`, so this is not a 30 day absolute maximum. It supports CIMD and Dynamic Client Registration, PKCE S256, exact `https://agent-hub.chik4ge.me/mcp` audience binding, token refresh rotation, and revocation through the provider. Its protected MCP route forwards only signed owner/agent context to the origin. The Worker does not receive DB/Kafka credentials.
 
 See [worker/README.md](worker/README.md) for the Cloudflare resources, variables, secret names, free-tier limits, and dashboard steps. Create and bind the OAuth KV namespace, set `ACCESS_APP_AUD`, `AGENT_HUB_ORIGIN`, `HUB_HMAC_SECRET`, and `AGENT_GRANTS_JSON`, then deploy only after the internal K8s origin is healthy. Secrets belong in 1Password and Worker secrets, never in Git or chat.
 
