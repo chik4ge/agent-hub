@@ -195,11 +195,6 @@ async function dashboardHandler(request: Request, env: Env): Promise<Response> {
   } catch {
     return privateResponse("Invalid JSON.", 400);
   }
-  const ownerIdentity = ownerGrant.agents.owner;
-  if (!ownerIdentity || !ownerIdentity.scopes.includes("tasks:read")
-      || !ownerIdentity.allowedAgents.includes("meme") || !ownerIdentity.allowedAgents.includes("mozuku")) {
-    return privateResponse("Dashboard owner is not allowed.", 403);
-  }
   return proxyDashboardRequest(request, body, env, ownerGrant.ownerId);
 }
 

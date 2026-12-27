@@ -109,11 +109,9 @@ export const dashboardJs = `(() => {
   state.addEventListener("change", reloadFromFirst);
   previous.addEventListener("click", () => { if (page > 1) { page -= 1; load(); } });
   next.addEventListener("click", () => { if (page < pageCount) { page += 1; load(); } });
-  const savedTheme = localStorage.getItem("agent-hub-theme");
-  if (savedTheme === "dark" || savedTheme === "light") document.documentElement.dataset.theme = savedTheme;
   document.getElementById("theme-button").addEventListener("click", () => {
     const nextTheme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-    document.documentElement.dataset.theme = nextTheme; localStorage.setItem("agent-hub-theme", nextTheme);
+    document.documentElement.dataset.theme = nextTheme;
   });
   load();
 })();`;
