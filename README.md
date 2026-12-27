@@ -72,6 +72,8 @@ MCP clients can connect to `/mcp` using the same bearer token. For clients that 
 
 MCP tools are `tasks_list`, `task_submit`, `task_claim`, `task_complete`, and `task_fail`.
 
+Each tool advertises its OAuth scopes in `_meta.securitySchemes` and its effect hints in `annotations`. `tasks_list` needs `tasks:read`; write tools also need their matching submit, claim, or complete scope. Missing write scopes return the MCP `mcp/www_authenticate` challenge so ChatGPT can request a step-up grant. After a descriptor or scope change, refresh the MCP connection in ChatGPT and reauthorize if prompted; an existing read-only grant is not expanded by the server.
+
 ## Kafka event check
 
 The publisher retries transient delivery failures with backoff. A Kafka message can be delivered more than once if Kafka accepted it and the DB mark-published step failed, so consumers should deduplicate by the `event-id` header or the event JSON `id`.

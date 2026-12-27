@@ -245,17 +245,29 @@ function isRecord(value: unknown): value is Record<string, any> {
 function createMcpServer(service: TaskService, identity: Identity): McpServer {
   const server = new McpServer({ name: "agent-hub", version: "0.1.0" });
   const stateSchema = z.enum(TASK_STATES).optional();
-  server.tool("tasks_list", "List this owner's tasks, optionally filtered by state.", {
-    state: stateSchema,
-    limit: z.number().int().min(1).max(100).optional(),
-  }, async ({ state, limit }) => toolResult(async () => service.list(identity, state, limit ?? 50)));
-  server.tool("task_submit", "Create an idempotent task for an allowlisted agent.", {
-    input: z.record(z.string(), z.unknown()),
-    idempotencyKey: z.string().min(1).max(200),
-    assignee: z.string().nullable().optional(),
-    deadline: z.string().nullable().optional(),
-    parentTaskId: z.string().uuid().nullable().optional(),
-    correlationId: z.string().uuid().optional(),
+  server.registerTool("tasks_list", {
+    title: "List tasks",
+    description: "List this owner's tasks, optionally filtered by state.",
+    inputSchema: {
+      state: stateSchema,
+      limit: z.number().int().min(1).max(100).optional(),
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    _meta: oauthSecurityMetadata(["tasks:read"]),
+  }, async ({ state, limit }) => toolResult(async () => service.list(identity, state, limit ?? 50), ["tasks:read"]));
+  server.registerTool("task_submit", {
+    title: "Submit task",
+    description: "Create an idempotent task for an allowlisted agent.",
+    inputSchema: {
+      input: z.record(z.string(), z.unknown()),
+      idempotencyKey: z.string().min(1).max(200),
+      assignee: z.string().nullable().optional(),
+      deadline: z.string().nullable().optional(),
+      parentTaskId: z.string().uuid().nullable().optional(),
+      correlationId: z.string().uuid().optional(),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    _meta: oauthSecurityMetadata(["tasks:read", "tasks:submit"]),
   }, async (input) => toolResult(async () => service.submit(identity, {
     input: input.input,
     idempotencyKey: input.idempotencyKey,
@@ -263,35 +275,69 @@ function createMcpServer(service: TaskService, identity: Identity): McpServer {
     ...(input.deadline === undefined ? {} : { deadline: input.deadline }),
     ...(input.parentTaskId === undefined ? {} : { parentTaskId: input.parentTaskId }),
     ...(input.correlationId === undefined ? {} : { correlationId: input.correlationId }),
-  })));
-  server.tool("task_claim", "Claim one queued task for the authenticated agent.", {
-    taskId: z.string().uuid(),
-    idempotencyKey: z.string().min(1).max(200),
-    leaseSeconds: z.number().int().min(30).max(3600).optional(),
-  }, async ({ taskId, idempotencyKey, leaseSeconds }) => toolResult(async () => service.claim(identity, taskId, idempotencyKey, leaseSeconds ?? 120)));
-  server.tool("task_complete", "Complete a currently claimed task using optimistic version checking.", {
-    taskId: z.string().uuid(),
-    idempotencyKey: z.string().min(1).max(200),
-    expectedVersion: z.number().int().min(1),
-    result: z.record(z.string(), z.unknown()),
-  }, async ({ taskId, idempotencyKey, expectedVersion, result }) => toolResult(async () => service.complete(identity, taskId, idempotencyKey, expectedVersion, result)));
-  server.tool("task_fail", "Mark a currently claimed task failed using optimistic version checking.", {
-    taskId: z.string().uuid(),
-    idempotencyKey: z.string().min(1).max(200),
-    expectedVersion: z.number().int().min(1),
-    error: z.record(z.string(), z.unknown()),
-  }, async ({ taskId, idempotencyKey, expectedVersion, error }) => toolResult(async () => service.fail(identity, taskId, idempotencyKey, expectedVersion, error)));
+  }), ["tasks:read", "tasks:submit"]));
+  server.registerTool("task_claim", {
+    title: "Claim task",
+    description: "Claim one queued task for the authenticated agent.",
+    inputSchema: {
+      taskId: z.string().uuid(),
+      idempotencyKey: z.string().min(1).max(200),
+      leaseSeconds: z.number().int().min(30).max(3600).optional(),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+    _meta: oauthSecurityMetadata(["tasks:read", "tasks:claim"]),
+  }, async ({ taskId, idempotencyKey, leaseSeconds }) => toolResult(async () => service.claim(identity, taskId, idempotencyKey, leaseSeconds ?? 120), ["tasks:read", "tasks:claim"]));
+  server.registerTool("task_complete", {
+    title: "Complete task",
+    description: "Complete a currently claimed task using optimistic version checking.",
+    inputSchema: {
+      taskId: z.string().uuid(),
+      idempotencyKey: z.string().min(1).max(200),
+      expectedVersion: z.number().int().min(1),
+      result: z.record(z.string(), z.unknown()),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    _meta: oauthSecurityMetadata(["tasks:read", "tasks:complete"]),
+  }, async ({ taskId, idempotencyKey, expectedVersion, result }) => toolResult(async () => service.complete(identity, taskId, idempotencyKey, expectedVersion, result), ["tasks:read", "tasks:complete"]));
+  server.registerTool("task_fail", {
+    title: "Fail task",
+    description: "Mark a currently claimed task failed using optimistic version checking.",
+    inputSchema: {
+      taskId: z.string().uuid(),
+      idempotencyKey: z.string().min(1).max(200),
+      expectedVersion: z.number().int().min(1),
+      error: z.record(z.string(), z.unknown()),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    _meta: oauthSecurityMetadata(["tasks:read", "tasks:complete"]),
+  }, async ({ taskId, idempotencyKey, expectedVersion, error }) => toolResult(async () => service.fail(identity, taskId, idempotencyKey, expectedVersion, error), ["tasks:read", "tasks:complete"]));
   return server;
 }
 
-async function toolResult<T>(action: () => Promise<T>) {
+const MCP_RESOURCE_METADATA_URL = "https://agent-hub.chik4ge.me/.well-known/oauth-protected-resource/mcp";
+
+function oauthSecurityMetadata(scopes: string[]): Record<string, unknown> {
+  return { securitySchemes: [{ type: "oauth2", scopes }] };
+}
+
+async function toolResult<T>(action: () => Promise<T>, requiredScopes: string[]) {
   try {
     const value = await action();
     return { content: [{ type: "text" as const, text: JSON.stringify(value) }] };
   } catch (error) {
     const code = error instanceof AppError ? error.code : "internal_error";
     const message = error instanceof Error ? error.message : "Request failed";
-    return { isError: true, content: [{ type: "text" as const, text: JSON.stringify({ error: { code, message } }) }] };
+    return {
+      isError: true,
+      content: [{ type: "text" as const, text: JSON.stringify({ error: { code, message } }) }],
+      ...(code === "insufficient_scope" ? {
+        _meta: {
+          "mcp/www_authenticate": [
+            `Bearer resource_metadata="${MCP_RESOURCE_METADATA_URL}", error="insufficient_scope", error_description="Additional OAuth permissions are required for this tool.", scope="${requiredScopes.join(" ")}"`,
+          ],
+        },
+      } : {}),
+    };
   }
 }
 
