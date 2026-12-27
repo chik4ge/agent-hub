@@ -8,14 +8,17 @@ import type { Config } from "../src/config.js";
 import type { JsonObject, Task, TaskState } from "../src/domain.js";
 import type { EventDeliveryRecord, EventRepository, EventSubscriptionRecord, TaskLifecycleEvent } from "../src/event-repository.js";
 import { EventSubscriptionService } from "../src/mcp-events.js";
-import type { CreateTaskRecord, OutboxEntry, TaskRepository } from "../src/repository.js";
+import { MuseHookEventService } from "../src/muse-hook.js";
+import type { CreateTaskRecord, OutboxEntry, TaskEventStreamPage, TaskEventStreamRow, TaskRepository } from "../src/repository.js";
 import { TaskService } from "../src/service.js";
 
 const testSecret = "local-test-only-worker-hmac-secret-value";
+const hookToken = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v";
 const metadataUrl = "https://agent-hub.chik4ge.me/.well-known/oauth-protected-resource/mcp";
 
 class TestRepository implements TaskRepository, EventRepository {
   readonly nonces = new Set<string>();
+  hookRows: TaskEventStreamRow[] = [];
   createCalls = 0;
 
   async healthCheck(): Promise<void> {}
@@ -35,6 +38,14 @@ class TestRepository implements TaskRepository, EventRepository {
   async claimOutbox(_workerId: string, _limit: number): Promise<OutboxEntry[]> { return []; }
   async markOutboxPublished(_eventId: string, _workerId: string): Promise<void> {}
   async retryOutbox(_eventId: string, _workerId: string, _delayMs: number): Promise<void> {}
+  async readTaskEventPage(ownerId: string, afterSequence: string, limit: number): Promise<TaskEventStreamPage> {
+    if (ownerId !== "home") return { rows: [], nextSequence: afterSequence, hasMore: false };
+    const rows = this.hookRows.filter((row) => BigInt(row.streamSequence) > BigInt(afterSequence))
+      .sort((left, right) => Number(BigInt(left.streamSequence) - BigInt(right.streamSequence)));
+    const hasMore = rows.length > limit;
+    const selected = hasMore ? rows.slice(0, limit) : rows;
+    return { rows: selected, nextSequence: selected.at(-1)?.streamSequence ?? afterSequence, hasMore };
+  }
   async taskBelongsToOwner(_ownerId: string, _taskId: string): Promise<boolean> { return false; }
   async upsertSubscription(_subscription: EventSubscriptionRecord): Promise<void> {}
   async unsubscribe(_ownerId: string, _agentId: string, _subscriptionId: string): Promise<boolean> { return false; }
@@ -45,7 +56,10 @@ class TestRepository implements TaskRepository, EventRepository {
   async deactivateSubscription(_subscriptionId: string): Promise<void> {}
 }
 
-async function withMcpServer(run: (url: string, repository: TestRepository) => Promise<void>): Promise<void> {
+async function withMcpServer(
+  run: (url: string, repository: TestRepository) => Promise<void>,
+  museHookStreamOptions?: { maxDurationMs: number; pollIntervalMs: number; heartbeatMs: number },
+): Promise<void> {
   const repository = new TestRepository();
   const service = new TaskService(repository);
   const eventService = new EventSubscriptionService(repository, "test-only-event-encryption-secret-32bytes");
@@ -57,11 +71,13 @@ async function withMcpServer(run: (url: string, repository: TestRepository) => P
     devTokens: new Map(),
     workerHmacSecret: testSecret,
     eventSubscriptionEncryptionKey: "test-only-event-encryption-secret-32bytes",
+    museHookBearerToken: hookToken,
     allowedOrigins: new Set(),
     kafkaBrokers: [],
     kafkaTopic: "unused",
   };
-  const dependencies = { config, repository, service, eventService };
+  const museHookService = new MuseHookEventService(repository, hookToken, testSecret);
+  const dependencies = { config, repository, service, eventService, museHookService, ...(museHookStreamOptions ? { museHookStreamOptions } : {}) };
   const server = createNodeServer(createApp(dependencies), dependencies);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -73,6 +89,89 @@ async function withMcpServer(run: (url: string, repository: TestRepository) => P
     await once(server, "close");
   }
 }
+
+function hookRow(input: Partial<TaskEventStreamRow> & Pick<TaskEventStreamRow, "eventId" | "taskId" | "streamSequence">): TaskEventStreamRow {
+  return {
+    eventId: input.eventId,
+    taskId: input.taskId,
+    state: input.state ?? "queued",
+    assignee: input.assignee === undefined ? "meme" : input.assignee,
+    version: input.version ?? 1,
+    occurredAt: input.occurredAt ?? "2026-12-26T00:00:00.000Z",
+    streamSequence: input.streamSequence,
+  };
+}
+
+test("Muse Hook poll is bearer protected, scope fixed, metadata only, and cursor survives reconnect", async () => {
+  await withMcpServer(async (mcpUrl, repository) => {
+    repository.hookRows = [
+      hookRow({ eventId: "event-meme", taskId: "task-meme", streamSequence: "1" }),
+      hookRow({ eventId: "event-mozuku", taskId: "task-mozuku", streamSequence: "2", assignee: "mozuku" }),
+      hookRow({ eventId: "event-claimed", taskId: "task-claimed", streamSequence: "3", state: "claimed" }),
+    ];
+    const url = new URL("/v1/hooks/muse/events", mcpUrl).toString();
+    assert.equal((await fetch(url)).status, 401);
+    assert.equal((await fetch(url, { headers: { authorization: "Bearer wrong-token" } })).status, 401);
+
+    const first = await fetch(url, { headers: { authorization: `Bearer ${hookToken}` } });
+    assert.equal(first.status, 200);
+    assert.equal(first.headers.get("cache-control"), "no-store");
+    const result = await first.json() as { events: Array<Record<string, unknown>>; cursor: string; hasMore: boolean };
+    assert.equal(result.hasMore, false);
+    assert.deepEqual(result.events, [{
+      eventId: "event-meme", taskId: "task-meme", state: "queued", assignee: "meme", version: 1,
+      occurredAt: "2026-12-26T00:00:00.000Z",
+    }]);
+    assert.equal(Object.hasOwn(result.events[0] ?? {}, "input"), false);
+    assert.equal(Object.hasOwn(result.events[0] ?? {}, "result"), false);
+    const replay = await fetch(url, { headers: { authorization: `Bearer ${hookToken}` } });
+    assert.equal((await replay.json() as { events: Array<{ eventId: string }> }).events[0]?.eventId, "event-meme");
+
+    repository.hookRows.push(hookRow({ eventId: "event-next", taskId: "task-next", streamSequence: "4" }));
+    const afterRestart = await fetch(`${url}?cursor=${encodeURIComponent(result.cursor)}`, { headers: { authorization: `Bearer ${hookToken}` } });
+    assert.deepEqual((await afterRestart.json() as { events: Array<{ eventId: string }> }).events.map((event) => event.eventId), ["event-next"]);
+    const wrongCursorSigner = new MuseHookEventService(repository, hookToken, "different-server-signing-key-32-bytes-long");
+    await assert.rejects(wrongCursorSigner.poll(result.cursor), /Cursor is invalid/);
+  });
+});
+
+test("Muse Hook catch-up paginates and resumes from its last scanned row", async () => {
+  await withMcpServer(async (mcpUrl, repository) => {
+    repository.hookRows = Array.from({ length: 201 }, (_, index) => hookRow({
+      eventId: `event-${index + 1}`,
+      taskId: `task-${index + 1}`,
+      streamSequence: String(index + 1),
+      assignee: index % 2 === 0 ? "meme" : "mozuku",
+    }));
+    const url = new URL("/v1/hooks/muse/events", mcpUrl);
+    const first = await fetch(url, { headers: { authorization: `Bearer ${hookToken}` } });
+    const firstPage = await first.json() as { events: Array<{ eventId: string }>; cursor: string; hasMore: boolean };
+    assert.equal(firstPage.events.length, 100);
+    assert.equal(firstPage.hasMore, true);
+    const second = await fetch(`${url}?cursor=${encodeURIComponent(firstPage.cursor)}`, { headers: { authorization: `Bearer ${hookToken}` } });
+    const secondPage = await second.json() as { events: Array<{ eventId: string }>; hasMore: boolean };
+    assert.equal(secondPage.events.length, 1);
+    assert.equal(secondPage.events[0]?.eventId, "event-201");
+    assert.equal(secondPage.hasMore, false);
+  });
+});
+
+test("Muse Hook SSE sends catch-up batches, heartbeat, and a bounded end cursor", async () => {
+  await withMcpServer(async (mcpUrl, repository) => {
+    repository.hookRows = [hookRow({ eventId: "event-sse", taskId: "task-sse", streamSequence: "1" })];
+    const url = new URL("/v1/hooks/muse/events/stream", mcpUrl);
+    const response = await fetch(url, { headers: { authorization: `Bearer ${hookToken}`, accept: "text/event-stream" } });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/);
+    assert.equal(response.headers.get("cache-control"), "no-store, no-transform");
+    const body = await response.text();
+    assert.match(body, /event: batch/);
+    assert.match(body, /event-sse/);
+    assert.match(body, /: heartbeat/);
+    assert.match(body, /event: end/);
+    assert.match(body, /max_duration/);
+  }, { maxDurationMs: 55, pollIntervalMs: 5, heartbeatMs: 10 });
+});
 
 async function mcpPost(url: string, bodyValue: unknown, scopes: string[], accept = "application/json, text/event-stream", protocolVersion?: string): Promise<Response> {
   const body = Buffer.from(JSON.stringify(bodyValue));

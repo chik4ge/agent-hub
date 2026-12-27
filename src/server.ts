@@ -7,6 +7,7 @@ import { TaskService } from "./service.js";
 import { EventDeliveryWorker, EventSubscriptionService } from "./mcp-events.js";
 import { PostgresEventRepository } from "./postgres-event-repository.js";
 import { TaskEventConsumer } from "./task-event-consumer.js";
+import { MuseHookEventService } from "./muse-hook.js";
 
 const config = loadConfig();
 const sql = createSql(config.databaseUrl);
@@ -14,8 +15,10 @@ const repository = new PostgresTaskRepository(sql, config.kafkaTopic);
 const eventRepository = new PostgresEventRepository(sql);
 const service = new TaskService(repository);
 const eventService = new EventSubscriptionService(eventRepository, config.eventSubscriptionEncryptionKey);
-const app = createApp({ config, repository, service, eventService });
-const server = createNodeServer(app, { config, repository, service, eventService });
+const museHookService = new MuseHookEventService(repository, config.museHookBearerToken, config.workerHmacSecret);
+const dependencies = { config, repository, service, eventService, museHookService };
+const app = createApp(dependencies);
+const server = createNodeServer(app, dependencies);
 
 let kafka: Kafka | undefined;
 let producer: ReturnType<Kafka["producer"]> | undefined;

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import test from "node:test";
 import { AppError, type Identity, type Task } from "../src/domain.js";
-import type { CreateTaskRecord, OutboxEntry, TaskRepository } from "../src/repository.js";
+import type { CreateTaskRecord, OutboxEntry, TaskEventStreamPage, TaskRepository } from "../src/repository.js";
 import { authenticateWorkerRequest, canonicalRequest } from "../src/security.js";
 import { TaskService } from "../src/service.js";
 
@@ -66,6 +66,9 @@ class MemoryRepository implements TaskRepository {
   async claimOutbox(): Promise<OutboxEntry[]> { return []; }
   async markOutboxPublished(): Promise<void> {}
   async retryOutbox(): Promise<void> {}
+  async readTaskEventPage(_ownerId: string, afterSequence: string): Promise<TaskEventStreamPage> {
+    return { rows: [], nextSequence: afterSequence, hasMore: false };
+  }
 
   private finish(ownerId: string, taskId: string, agentId: string, key: string, expectedVersion: number, state: "completed" | "failed", value: Record<string, unknown>): Task | null {
     const task = this.tasks.get(taskId);

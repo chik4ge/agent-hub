@@ -4,6 +4,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport, type StreamableHTTPServerTransportOptions } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
 import { Hono, type Context } from "hono";
+import { streamSSE } from "hono/streaming";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { AppError, TASK_STATES, type Identity, type TaskState } from "./domain.js";
 import { assertAllowedOrigin, type Config } from "./config.js";
@@ -11,6 +12,7 @@ import type { TaskRepository } from "./repository.js";
 import { createAuthenticator } from "./security.js";
 import { TaskService, type SubmitTaskInput } from "./service.js";
 import { EventSubscriptionService, McpEventError } from "./mcp-events.js";
+import { MUSE_HOOK_STREAM_DEFAULTS, MuseHookEventService } from "./muse-hook.js";
 
 interface AppVariables {
   identity: Identity;
@@ -21,11 +23,73 @@ interface AppDependencies {
   repository: TaskRepository;
   service: TaskService;
   eventService: EventSubscriptionService;
+  museHookService: MuseHookEventService;
+  museHookStreamOptions?: { maxDurationMs: number; pollIntervalMs: number; heartbeatMs: number };
 }
 
 export function createApp(dependencies: AppDependencies): Hono<{ Variables: AppVariables }> {
   const app = new Hono<{ Variables: AppVariables }>();
   const authenticate = createAuthenticator(dependencies.config, dependencies.repository);
+
+  app.get("/v1/hooks/muse/events", async (context) => {
+    assertAllowedOrigin(context.req.raw, dependencies.config);
+    dependencies.museHookService.authenticate(context.req.raw);
+    context.header("Cache-Control", "no-store");
+    const cursor = context.req.query("cursor");
+    return context.json(await dependencies.museHookService.poll(cursor));
+  });
+
+  app.get("/v1/hooks/muse/events/stream", async (context) => {
+    assertAllowedOrigin(context.req.raw, dependencies.config);
+    dependencies.museHookService.authenticate(context.req.raw);
+    const queryCursor = context.req.query("cursor");
+    const initialCursor = queryCursor || context.req.header("last-event-id") || undefined;
+    const options = dependencies.museHookStreamOptions ?? MUSE_HOOK_STREAM_DEFAULTS;
+    const response = streamSSE(context, async (stream) => {
+      const deadline = Date.now() + options.maxDurationMs;
+      let cursor = initialCursor;
+      let lastHeartbeat = Date.now();
+      while (!stream.aborted && !stream.closed && Date.now() < deadline) {
+        const page = await dependencies.museHookService.poll(cursor);
+        if (page.cursor !== cursor || page.events.length > 0 || page.hasMore) {
+          cursor = page.cursor;
+          try {
+            await stream.writeSSE({
+              event: "batch",
+              id: page.cursor,
+              retry: 1000,
+              data: JSON.stringify({ events: page.events, cursor: page.cursor, hasMore: page.hasMore }),
+            });
+          } catch {
+            return;
+          }
+          continue;
+        }
+        const remaining = deadline - Date.now();
+        const untilHeartbeat = options.heartbeatMs - (Date.now() - lastHeartbeat);
+        if (untilHeartbeat <= 0) {
+          try {
+            await stream.write(": heartbeat\n\n");
+          } catch {
+            return;
+          }
+          lastHeartbeat = Date.now();
+          continue;
+        }
+        await wait(Math.max(1, Math.min(options.pollIntervalMs, untilHeartbeat, remaining)));
+      }
+      if (!stream.aborted && !stream.closed) {
+        try {
+          await stream.writeSSE({ event: "end", ...(cursor ? { id: cursor } : {}), data: JSON.stringify({ reason: "max_duration" }) });
+        } catch {
+          // The receiver may close after consuming the last batch.
+        }
+      }
+    });
+    response.headers.set("Cache-Control", "no-store, no-transform");
+    response.headers.set("X-Accel-Buffering", "no");
+    return response;
+  });
 
   app.get("/healthz", (context) => context.json({ ok: true, service: "agent-hub" }));
   app.get("/readyz", async (context) => {
@@ -37,6 +101,10 @@ export function createApp(dependencies: AppDependencies): Hono<{ Variables: AppV
     }
   });
   app.use("/v1/*", async (context, next) => {
+    if (context.req.path.startsWith("/v1/hooks/muse/events")) {
+      await next();
+      return;
+    }
     assertAllowedOrigin(context.req.raw, dependencies.config);
     context.set("identity", await authenticate(context.req.raw));
     await next();
@@ -127,6 +195,10 @@ export function createApp(dependencies: AppDependencies): Hono<{ Variables: AppV
     return context.json({ error: { code: "internal_error", message: "Request failed" } }, 500);
   });
   return app;
+}
+
+function wait(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
 export function createNodeServer(app: Hono<any>, dependencies: AppDependencies) {

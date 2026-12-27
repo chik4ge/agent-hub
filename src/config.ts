@@ -10,6 +10,7 @@ export interface Config {
   devTokens: Map<string, { agentId: string; ownerId: string; scopes: string[]; allowedAgents: string[] }>;
   workerHmacSecret: string;
   eventSubscriptionEncryptionKey: string;
+  museHookBearerToken: string;
   allowedOrigins: Set<string>;
   kafkaBrokers: string[];
   kafkaTopic: string;
@@ -32,6 +33,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (authMode === "worker-hmac" && Buffer.byteLength(eventSubscriptionEncryptionKey, "utf8") < 32) {
     throw new Error("EVENT_SUBSCRIPTION_ENCRYPTION_KEY must be at least 32 bytes in worker-hmac mode");
   }
+  const museHookBearerToken = env.MUSE_HOOK_BEARER_TOKEN ?? "";
+  if (museHookBearerToken && (!/^[A-Za-z0-9_-]{43,128}$/.test(museHookBearerToken) || Buffer.byteLength(museHookBearerToken, "utf8") < 32)) {
+    throw new Error("MUSE_HOOK_BEARER_TOKEN must be a base64url token with at least 32 random bytes");
+  }
   const allowedOrigins = new Set((env.ALLOWED_ORIGINS ?? "http://localhost:8788,http://127.0.0.1:8788")
     .split(",").map((entry) => entry.trim()).filter(Boolean));
   return {
@@ -42,6 +47,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     devTokens,
     workerHmacSecret,
     eventSubscriptionEncryptionKey,
+    museHookBearerToken,
     allowedOrigins,
     kafkaBrokers: (env.KAFKA_BROKERS ?? "").split(",").map((value) => value.trim()).filter(Boolean),
     kafkaTopic: env.KAFKA_TOPIC ?? "agent-hub.task-events",

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import postgres, { type Sql, type TransactionSql } from "postgres";
 import { AppError, type JsonObject, type Task, type TaskState } from "./domain.js";
-import type { CreateTaskRecord, OutboxEntry, TaskRepository } from "./repository.js";
+import type { CreateTaskRecord, OutboxEntry, TaskEventStreamPage, TaskRepository } from "./repository.js";
 
 type TaskRow = {
   id: string;
@@ -276,7 +276,47 @@ export class PostgresTaskRepository implements TaskRepository {
     `;
   }
 
+  async readTaskEventPage(ownerId: string, afterSequence: string, limit: number): Promise<TaskEventStreamPage> {
+    const rows = await this.sql<{
+      id: string;
+      task_id: string;
+      state: TaskState;
+      assignee: string | null;
+      task_version: number;
+      occurred_at: Date | string;
+      event_seq: string;
+    }[]>`
+      SELECT id, task_id,
+        CASE WHEN jsonb_typeof(payload) = 'string' THEN ((payload #>> '{}')::jsonb)->>'state' ELSE payload->>'state' END AS state,
+        CASE WHEN jsonb_typeof(payload) = 'string' THEN ((payload #>> '{}')::jsonb)->>'assignee' ELSE payload->>'assignee' END AS assignee,
+        task_version, occurred_at, owner_sequence::text AS event_seq
+      FROM task_events
+      WHERE owner_id = ${ownerId} AND owner_sequence > ${afterSequence}::bigint
+      ORDER BY owner_sequence
+      LIMIT ${limit + 1}
+    `;
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const nextSequence = pageRows.at(-1)?.event_seq ?? afterSequence;
+    return {
+      rows: pageRows.map((row) => ({
+        eventId: row.id,
+        taskId: row.task_id,
+        state: row.state,
+        assignee: row.assignee,
+        version: row.task_version,
+        occurredAt: asDate(row.occurred_at).toISOString(),
+        streamSequence: row.event_seq,
+      })),
+      nextSequence,
+      hasMore,
+    };
+  }
+
   private async appendEvent(tx: TransactionSql, task: Task, eventType: string, actor: string): Promise<void> {
+    // Hold the owner-scoped stream append lock until commit. This makes sequence
+    // values a safe replay order even when task transactions finish close together.
+    await tx`SELECT pg_advisory_xact_lock(hashtext('agent-hub-task-events'), hashtext(${task.ownerId}))`;
     const event = {
       id: randomUUID(),
       type: eventType,
@@ -291,9 +331,16 @@ export class PostgresTaskRepository implements TaskRepository {
       correlationId: task.correlationId,
       occurredAt: new Date().toISOString(),
     } satisfies JsonObject;
+    const [counter] = await tx<{ last_sequence: string }[]>`
+      INSERT INTO task_event_stream_counters (owner_id, last_sequence)
+      VALUES (${task.ownerId}, 1)
+      ON CONFLICT (owner_id) DO UPDATE SET last_sequence = task_event_stream_counters.last_sequence + 1
+      RETURNING last_sequence::text AS last_sequence
+    `;
+    if (!counter) throw new Error("Failed to allocate owner event sequence");
     await tx`
-      INSERT INTO task_events (id, task_id, owner_id, event_type, actor, task_version, payload)
-      VALUES (${event.id as string}, ${task.id}, ${task.ownerId}, ${eventType}, ${actor}, ${task.version}, ${JSON.stringify(event)}::jsonb)
+      INSERT INTO task_events (id, task_id, owner_id, event_type, actor, task_version, payload, owner_sequence)
+      VALUES (${event.id as string}, ${task.id}, ${task.ownerId}, ${eventType}, ${actor}, ${task.version}, ${JSON.stringify(event)}::jsonb, ${counter.last_sequence}::bigint)
     `;
     await tx`
       INSERT INTO outbox_events (id, task_id, topic, payload)

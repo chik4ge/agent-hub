@@ -20,6 +20,22 @@ export interface OutboxEntry {
   attempts: number;
 }
 
+export interface TaskEventStreamRow {
+  eventId: string;
+  taskId: string;
+  state: TaskState;
+  assignee: string | null;
+  version: number;
+  occurredAt: string;
+  streamSequence: string;
+}
+
+export interface TaskEventStreamPage {
+  rows: TaskEventStreamRow[];
+  nextSequence: string;
+  hasMore: boolean;
+}
+
 export interface TaskRepository {
   healthCheck(): Promise<void>;
   createTask(task: CreateTaskRecord): Promise<Task>;
@@ -31,4 +47,5 @@ export interface TaskRepository {
   claimOutbox(workerId: string, limit: number): Promise<OutboxEntry[]>;
   markOutboxPublished(eventId: string, workerId: string): Promise<void>;
   retryOutbox(eventId: string, workerId: string, delayMs: number): Promise<void>;
+  readTaskEventPage(ownerId: string, afterSequence: string, limit: number): Promise<TaskEventStreamPage>;
 }
