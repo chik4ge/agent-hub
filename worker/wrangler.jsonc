@@ -7,7 +7,7 @@
   "workers_dev": false,
   "vars": {
     "AGENT_HUB_ORIGIN": "https://agent-hub-origin.chik4ge.me",
-    "ACCESS_APP_AUD": "replace-after-creating-the-authorize-access-app"
+    "ACCESS_APP_AUD": "a576b657bf9284eb12e6982cec424c87cde513f600339a083f26f1ae3a7ef7c2"
   },
   "access": {
     "dev": {
@@ -18,7 +18,7 @@
   "kv_namespaces": [
     {
       "binding": "OAUTH_KV",
-      "id": "00000000000000000000000000000000"
+      "id": "055d937ad7a64dbe943c577efd56aca1"
     }
   ]
 }

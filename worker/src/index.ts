@@ -7,6 +7,8 @@ import {
   type OAuthResourceContext,
 } from "@cloudflare/workers-oauth-provider";
 import { isIdentityId as isValidIdentityId, normalizeEmail, parseOwnerGrants, type OwnerGrant } from "./grants.js";
+import { DASHBOARD_ACCESS_AUDIENCE, DASHBOARD_ACCESS_ISSUER, verifyDashboardAccessEmail } from "./dashboard-auth.js";
+import { dashboardCss, dashboardHtml, dashboardJs } from "./dashboard-page.js";
 
 interface Env {
   OAUTH_KV: KVNamespace;
@@ -34,7 +36,7 @@ const mcpHandler = {
   },
 };
 
-const defaultHandler: ExportedHandler<Env> = { fetch: authorizationHandler };
+const defaultHandler: ExportedHandler<Env> = { fetch: defaultRequestHandler };
 
 const provider = new OAuthProvider<Env>({
   apiRoute: "/mcp",
@@ -57,6 +59,11 @@ const provider = new OAuthProvider<Env>({
 });
 
 export default provider;
+
+async function defaultRequestHandler(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
+  if (new URL(request.url).pathname.startsWith("/dashboard")) return dashboardHandler(request, env);
+  return authorizationHandler(request, env, context);
+}
 
 async function authorizationHandler(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
@@ -132,6 +139,142 @@ async function authorizationHandler(request: Request, env: Env, context: Executi
   } catch (error) {
     return authorizationErrorResponse(error);
   }
+}
+
+async function dashboardHandler(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const pathname = url.pathname;
+  if (!pathname.startsWith("/dashboard")) return privateResponse("Not found", 404);
+  let ownerGrants: Record<string, OwnerGrant>;
+  try {
+    ownerGrants = parseOwnerGrants(env.AGENT_GRANTS_JSON);
+  } catch {
+    return privateResponse("Dashboard owner is not configured.", 503);
+  }
+  const assertion = request.headers.get("cf-access-jwt-assertion");
+  if (!assertion) return privateResponse("Cloudflare Access authentication is required.", 401);
+  let ownerEmail: string | null = null;
+  try {
+    ownerEmail = await verifyDashboardAccessEmail(
+      assertion,
+      DASHBOARD_ACCESS_ISSUER,
+      DASHBOARD_ACCESS_AUDIENCE,
+      Object.keys(ownerGrants),
+    );
+  } catch {
+    ownerEmail = null;
+  }
+  if (!ownerEmail) return privateResponse("Dashboard access is not allowed.", 403);
+  const ownerGrant = ownerGrants[ownerEmail];
+  if (!ownerGrant) return privateResponse("Dashboard access is not allowed.", 403);
+
+  if (request.method !== "GET" && request.method !== "HEAD" && pathname !== "/dashboard/api/conversations") {
+    return privateResponse("Method not allowed", 405, { Allow: "GET, HEAD" });
+  }
+  if (pathname === "/dashboard" || pathname === "/dashboard/") {
+    return staticDashboardResponse(request.method, dashboardHtml, "text/html; charset=utf-8");
+  }
+  if (pathname === "/dashboard/styles.css") {
+    return staticDashboardResponse(request.method, dashboardCss, "text/css; charset=utf-8");
+  }
+  if (pathname === "/dashboard/app.js") {
+    return staticDashboardResponse(request.method, dashboardJs, "text/javascript; charset=utf-8");
+  }
+  if (pathname !== "/dashboard/api/conversations") return privateResponse("Not found", 404);
+  if (request.method !== "POST") return privateResponse("Method not allowed", 405, { Allow: "POST" });
+  if (request.headers.get("origin") !== resourceUrlOrigin()) return privateResponse("Request origin is not allowed.", 403);
+  if (!request.headers.get("content-type")?.toLowerCase().startsWith("application/json")) {
+    return privateResponse("JSON is required.", 415);
+  }
+  if (!env.AGENT_HUB_ORIGIN || !env.HUB_HMAC_SECRET) return privateResponse("Dashboard origin is not configured.", 503);
+
+  const body = new Uint8Array(await request.arrayBuffer());
+  if (body.byteLength > 4096) return privateResponse("Request is too large.", 413);
+  try {
+    JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    return privateResponse("Invalid JSON.", 400);
+  }
+  const ownerIdentity = ownerGrant.agents.owner;
+  if (!ownerIdentity || !ownerIdentity.scopes.includes("tasks:read")
+      || !ownerIdentity.allowedAgents.includes("meme") || !ownerIdentity.allowedAgents.includes("mozuku")) {
+    return privateResponse("Dashboard owner is not allowed.", 403);
+  }
+  return proxyDashboardRequest(request, body, env, ownerGrant.ownerId);
+}
+
+function resourceUrlOrigin(): string {
+  return new URL(resourceUrl).origin;
+}
+
+function staticDashboardResponse(method: string, content: string, contentType: string): Response {
+  const headers = dashboardHeaders(contentType);
+  return new Response(method === "HEAD" ? null : content, { status: 200, headers });
+}
+
+function privateResponse(body: string, status: number, extraHeaders?: Record<string, string>): Response {
+  return new Response(body, { status, headers: dashboardHeaders("text/plain; charset=utf-8", extraHeaders) });
+}
+
+function dashboardHeaders(contentType: string, extraHeaders?: Record<string, string>): Headers {
+  const headers = new Headers({
+    "Content-Type": contentType,
+    "Cache-Control": "private, no-store, max-age=0",
+    "Pragma": "no-cache",
+    "Expires": "0",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Content-Security-Policy": "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'",
+  });
+  for (const [name, value] of Object.entries(extraHeaders ?? {})) headers.set(name, value);
+  return headers;
+}
+
+async function proxyDashboardRequest(request: Request, body: Uint8Array, env: Env, ownerId: string): Promise<Response> {
+  let originUrl: URL;
+  try {
+    originUrl = new URL(env.AGENT_HUB_ORIGIN);
+  } catch {
+    return privateResponse("Dashboard origin is not configured.", 503);
+  }
+  if (originUrl.username || originUrl.password || originUrl.search || originUrl.hash
+      || (originUrl.protocol !== "https:" && !isLoopbackHost(originUrl.hostname))) {
+    return privateResponse("Dashboard origin is not configured.", 503);
+  }
+  const targetUrl = new URL("/v1/dashboard/conversations", originUrl);
+  const bodyHash = await sha256Hex(body);
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const nonce = crypto.randomUUID();
+  const scopes = "tasks:read";
+  const allowedAgents = "meme mozuku";
+  const agentId = "owner";
+  const canonical = [timestamp, nonce, "POST", targetUrl.pathname, bodyHash, agentId, ownerId, scopes, allowedAgents].join("\n");
+  const signature = await hmacHex(env.HUB_HMAC_SECRET, canonical);
+  const headers = new Headers({
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+    "x-agent-hub-agent": agentId,
+    "x-agent-hub-owner": ownerId,
+    "x-agent-hub-scopes": scopes,
+    "x-agent-hub-allowed-agents": allowedAgents,
+    "x-agent-hub-timestamp": timestamp,
+    "x-agent-hub-nonce": nonce,
+    "x-agent-hub-signature": signature,
+  });
+  let upstream: Response;
+  const requestBody = new ArrayBuffer(body.byteLength);
+  new Uint8Array(requestBody).set(body);
+  try {
+    upstream = await fetch(new Request(targetUrl, { method: "POST", headers, body: requestBody, redirect: "manual" }));
+  } catch {
+    return privateResponse("Dashboard data is temporarily unavailable.", 502);
+  }
+  if (upstream.status >= 300 && upstream.status < 400) return privateResponse("Dashboard data is temporarily unavailable.", 502);
+  const contentType = upstream.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("application/json")) return privateResponse("Dashboard data is temporarily unavailable.", 502);
+  return new Response(upstream.body, { status: upstream.status, headers: dashboardHeaders("application/json; charset=utf-8") });
 }
 
 async function accessEmail(context: ExecutionContext, expectedAudience: string): Promise<string | null> {

@@ -13,6 +13,8 @@ import { createAuthenticator } from "./security.js";
 import { TaskService, type SubmitTaskInput } from "./service.js";
 import { EventSubscriptionService, McpEventError } from "./mcp-events.js";
 import { MUSE_HOOK_STREAM_DEFAULTS, MuseHookEventService } from "./muse-hook.js";
+import { assertDashboardIdentity, toDashboardConversation } from "./dashboard.js";
+import type { ConversationDirection } from "./repository.js";
 
 interface AppVariables {
   identity: Identity;
@@ -108,6 +110,51 @@ export function createApp(dependencies: AppDependencies): Hono<{ Variables: AppV
     assertAllowedOrigin(context.req.raw, dependencies.config);
     context.set("identity", await authenticate(context.req.raw));
     await next();
+  });
+
+  app.post("/v1/dashboard/conversations", async (context) => {
+    const identity = context.get("identity");
+    assertDashboardIdentity(identity);
+    const input = await readJsonObject(context);
+    if (Object.keys(input).some((key) => !["direction", "state", "search", "page", "pageSize"].includes(key))) {
+      throw new AppError(400, "invalid_dashboard_query", "Only dashboard filter fields are accepted");
+    }
+    const rawDirection = typeof input.direction === "string" ? input.direction : undefined;
+    if (input.direction !== undefined && typeof input.direction !== "string") throw new AppError(400, "invalid_direction", "Unknown conversation direction");
+    if (rawDirection && rawDirection !== "mozuku-to-meme" && rawDirection !== "meme-to-mozuku") {
+      throw new AppError(400, "invalid_direction", "Unknown conversation direction");
+    }
+    const stateValue = typeof input.state === "string" ? input.state : undefined;
+    if (input.state !== undefined && typeof input.state !== "string") throw new AppError(400, "invalid_state", "Unknown task state");
+    if (stateValue && !TASK_STATES.includes(stateValue as TaskState)) {
+      throw new AppError(400, "invalid_state", "Unknown task state");
+    }
+    if (input.search !== undefined && typeof input.search !== "string") throw new AppError(400, "invalid_search", "Search must be text");
+    const search = typeof input.search === "string" ? input.search.trim() || undefined : undefined;
+    if (search && (search.length > 120 || /[\u0000-\u001f\u007f]/.test(search))) {
+      throw new AppError(400, "invalid_search", "Search must be 120 characters or fewer");
+    }
+    const page = parseDashboardInteger(input.page, 1, 10_000, "page");
+    const pageSize = parseDashboardInteger(input.pageSize, 20, 50, "pageSize");
+    const result = await dependencies.repository.readConversationPage(identity.ownerId, {
+      ...(rawDirection ? { direction: rawDirection as ConversationDirection } : {}),
+      ...(stateValue ? { state: stateValue as TaskState } : {}),
+      ...(search ? { search } : {}),
+      page,
+      pageSize,
+    });
+    context.header("Cache-Control", "private, no-store, max-age=0");
+    context.header("Pragma", "no-cache");
+    context.header("X-Content-Type-Options", "nosniff");
+    return context.json({
+      items: result.tasks.map(toDashboardConversation),
+      totalCount: result.totalCount,
+      activeCount: result.activeCount,
+      latestUpdatedAt: result.latestUpdatedAt,
+      page,
+      pageSize,
+      pageCount: Math.ceil(result.totalCount / pageSize),
+    });
   });
 
   app.get("/v1/tasks", async (context) => {
@@ -428,6 +475,16 @@ async function readJsonObject(context: Context, allowEmpty = false): Promise<Rec
 function requiredIdempotencyKey(value: string | undefined): string {
   if (!value) throw new AppError(400, "missing_idempotency_key", "Idempotency-Key header is required");
   return value;
+}
+
+function parseDashboardInteger(value: unknown, defaultValue: number, maximum: number, name: string): number {
+  if (value === undefined) return defaultValue;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    throw new AppError(400, `invalid_${name}`, `${name} must be a positive integer`);
+  }
+  const parsed = value;
+  if (parsed > maximum) throw new AppError(400, `invalid_${name}`, `${name} exceeds its maximum`);
+  return parsed;
 }
 
 async function readNodeBody(request: IncomingMessage, maxBytes: number): Promise<Buffer> {

@@ -6,6 +6,8 @@
 flowchart LR
   Agents[めめ / もずく / Pi] -->|MCP + OAuth token| Edge[Cloudflare Worker<br/>OAuth Provider + MCP proxy]
   Edge -->|Tunnel + request HMAC| Origin[Agent Hub API<br/>Kubernetes]
+  Owner[Owner browser] -->|Access JWT; exact owner email| Dashboard[Worker dashboard<br/>JWT verification + read-only proxy]
+  Dashboard -->|HMAC: owner + tasks:read| Origin
   Origin -->|transaction| DB[(PostgreSQL<br/>tasks + audit + outbox)]
   MuseHook[Muse Hook<br/>dedicated bearer] -->|queued metadata poll / SSE| Origin
   Publisher[Outbox publisher] -->|at-least-once events| Kafka[(Kafka)]
@@ -18,6 +20,8 @@ PostgreSQL is the source of truth. A task mutation, immutable audit event, and o
 MCP clients only receive task protocol tools. They do not receive database credentials, Kafka credentials, Cloudflare service credentials, or unrestricted network access. The Worker verifies OAuth and constructs a signed assertion for the origin. The origin trusts that assertion only when its HMAC verifies, the timestamp is fresh, and the nonce has not been used. The HMAC secret is shared only between Worker and origin.
 
 The Muse Hook uses a separate read-only bearer that is restricted in code to owner `home`, assignee `meme`, and queued event metadata. It reads the append-only `task_events` audit log directly from PostgreSQL so it can catch up independently of Kafka consumer lag. Per-owner event sequences are allocated under a transaction advisory lock and committed with the task mutation. The Hook's cursor is signed with a server-only key and binds the exact owner/assignee filter. It cannot read task input/result or mutate tasks; the Muse worker still claims work using MCP OAuth.
+
+The personal dashboard is a separate browser route protected by its own Cloudflare Access application. It verifies the signed Access JWT, issuer, app audience, and exact owner email in the Worker, then derives the owner's `ownerId` from the existing grant and uses the existing Worker HMAC to request a read-only PostgreSQL view. The origin route accepts only the `owner` identity with `tasks:read` and the two fixed agent allowlist entries; normal agent MCP requests cannot route to the dashboard API. The page and API are no-store, the API accepts only bounded filter inputs, and task data is rendered as text after common credential redaction.
 
 ## Submit, claim, and complete
 

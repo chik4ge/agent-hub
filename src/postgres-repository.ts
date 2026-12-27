@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import postgres, { type Sql, type TransactionSql } from "postgres";
 import { AppError, type JsonObject, type Task, type TaskState } from "./domain.js";
-import type { CreateTaskRecord, OutboxEntry, TaskEventStreamPage, TaskRepository } from "./repository.js";
+import type { ConversationPage, ConversationPageQuery, CreateTaskRecord, OutboxEntry, TaskEventStreamPage, TaskRepository } from "./repository.js";
 
 type TaskRow = {
   id: string;
@@ -310,6 +310,80 @@ export class PostgresTaskRepository implements TaskRepository {
       })),
       nextSequence,
       hasMore,
+    };
+  }
+
+  async readConversationPage(ownerId: string, query: ConversationPageQuery): Promise<ConversationPage> {
+    const offset = (query.page - 1) * query.pageSize;
+    const direction = query.direction ?? null;
+    const state = query.state ?? null;
+    const search = query.search?.trim() || null;
+    const rows = await this.sql<{
+      id: string | null;
+      origin: string | null;
+      assignee: string | null;
+      state: TaskState | null;
+      input: JsonObject | string | null;
+      result: JsonObject | string | null;
+      error: JsonObject | string | null;
+      created_at: Date | string | null;
+      updated_at: Date | string | null;
+      response_at: Date | string | null;
+      total_count: number;
+      active_count: number;
+      latest_updated_at: Date | string | null;
+    }[]>`
+      WITH conversations AS MATERIALIZED (
+        SELECT t.id, t.origin, t.assignee, t.state, t.input, t.result, t.error,
+          t.created_at, t.updated_at,
+          (SELECT max(e.occurred_at) FROM task_events AS e
+            WHERE e.task_id = t.id AND e.event_type IN ('task.completed', 'task.failed')) AS response_at
+        FROM tasks AS t
+        WHERE t.owner_id = ${ownerId}
+          AND ((t.origin = 'mozuku' AND t.assignee = 'meme')
+            OR (t.origin = 'meme' AND t.assignee = 'mozuku'))
+      ), filtered AS MATERIALIZED (
+        SELECT * FROM conversations
+        WHERE (${direction}::text IS NULL
+            OR (${direction} = 'mozuku-to-meme' AND origin = 'mozuku')
+            OR (${direction} = 'meme-to-mozuku' AND origin = 'meme'))
+          AND (${state}::text IS NULL OR state = ${state}::text)
+          AND (${search}::text IS NULL OR strpos(lower(input::text || ' ' || coalesce(result::text, '') || ' ' || coalesce(error::text, '')), lower(${search}::text)) > 0)
+      ), summary AS (
+        SELECT (SELECT count(*)::int FROM filtered) AS total_count,
+          (SELECT count(*)::int FROM conversations WHERE state IN ('queued', 'claimed')) AS active_count,
+          (SELECT max(updated_at) FROM conversations) AS latest_updated_at
+      )
+      SELECT page.id, page.origin, page.assignee, page.state, page.input, page.result, page.error,
+        page.created_at, page.updated_at, page.response_at,
+        summary.total_count, summary.active_count, summary.latest_updated_at
+      FROM summary
+      LEFT JOIN LATERAL (
+        SELECT * FROM filtered ORDER BY created_at DESC, id DESC LIMIT ${query.pageSize} OFFSET ${offset}
+      ) AS page ON true
+    `;
+    const metadata = rows[0];
+    if (!metadata) throw new Error("Dashboard query did not return summary metadata");
+    const tasks = rows.flatMap((row) => {
+      if (!row.id || !row.origin || !row.assignee || !row.state || row.created_at === null || row.updated_at === null) return [];
+      return [{
+        id: row.id,
+        origin: row.origin,
+        assignee: row.assignee,
+        state: row.state,
+        input: asJsonObject(row.input ?? {}),
+        result: row.result === null ? null : asJsonObject(row.result),
+        error: row.error === null ? null : asJsonObject(row.error),
+        createdAt: asDate(row.created_at).toISOString(),
+        updatedAt: asDate(row.updated_at).toISOString(),
+        responseAt: row.response_at === null ? null : asDate(row.response_at).toISOString(),
+      }];
+    });
+    return {
+      tasks,
+      totalCount: Number(metadata.total_count),
+      activeCount: Number(metadata.active_count),
+      latestUpdatedAt: metadata.latest_updated_at === null ? null : asDate(metadata.latest_updated_at).toISOString(),
     };
   }
 

@@ -148,6 +148,10 @@ Store the 32-byte-or-stronger base64url token as `muse_hook_bearer_token` in the
 
 See [worker/README.md](worker/README.md) for the Cloudflare resources, variables, secret names, free-tier limits, and dashboard steps. Create and bind the OAuth KV namespace, set `ACCESS_APP_AUD`, `AGENT_HUB_ORIGIN`, `HUB_HMAC_SECRET`, and `AGENT_GRANTS_JSON`, then deploy only after the internal K8s origin is healthy. Secrets belong in 1Password and Worker secrets, never in Git or chat.
 
+## Owner dashboard
+
+The owner-only dashboard is served at `https://agent-hub.chik4ge.me/dashboard`. A separate Cloudflare Access application protects `/dashboard*` using an exact owner email policy. The Worker verifies the signed Access JWT's issuer, audience, and email, then signs a fixed `owner`/`tasks:read` request to the origin with the existing HMAC. The origin reads PostgreSQL tasks and terminal event timestamps for `home` tasks exchanged between `meme` and `mozuku`; the read-only route is `POST /v1/dashboard/conversations`. Ordinary agent OAuth tokens and direct origin requests cannot access it. Conversation fields are redacted for common credential labels and token formats before the Worker returns them, and the browser displays them as text. Pages and API responses are no-store.
+
 The lifetime options follow the provider's [token and client lifetime documentation](https://github.com/cloudflare/workers-oauth-provider/blob/main/docs/advanced-configuration.md#token-and-client-lifetimes). The MCP route uses the official TypeScript SDK's stateless [Streamable HTTP transport](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports).
 
 ## Tests

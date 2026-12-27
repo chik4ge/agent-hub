@@ -9,7 +9,7 @@ import type { JsonObject, Task, TaskState } from "../src/domain.js";
 import type { EventDeliveryRecord, EventRepository, EventSubscriptionRecord, TaskLifecycleEvent } from "../src/event-repository.js";
 import { EventSubscriptionService } from "../src/mcp-events.js";
 import { MuseHookEventService } from "../src/muse-hook.js";
-import type { CreateTaskRecord, OutboxEntry, TaskEventStreamPage, TaskEventStreamRow, TaskRepository } from "../src/repository.js";
+import type { ConversationPage, ConversationPageQuery, CreateTaskRecord, OutboxEntry, TaskEventStreamPage, TaskEventStreamRow, TaskRepository } from "../src/repository.js";
 import { TaskService } from "../src/service.js";
 
 const testSecret = "local-test-only-worker-hmac-secret-value";
@@ -45,6 +45,9 @@ class TestRepository implements TaskRepository, EventRepository {
     const hasMore = rows.length > limit;
     const selected = hasMore ? rows.slice(0, limit) : rows;
     return { rows: selected, nextSequence: selected.at(-1)?.streamSequence ?? afterSequence, hasMore };
+  }
+  async readConversationPage(_ownerId: string, _query: ConversationPageQuery): Promise<ConversationPage> {
+    return { tasks: [], totalCount: 0, activeCount: 0, latestUpdatedAt: null };
   }
   async taskBelongsToOwner(_ownerId: string, _taskId: string): Promise<boolean> { return false; }
   async upsertSubscription(_subscription: EventSubscriptionRecord): Promise<void> {}
