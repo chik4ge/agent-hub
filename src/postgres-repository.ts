@@ -359,7 +359,7 @@ export class PostgresTaskRepository implements TaskRepository {
         summary.total_count, summary.active_count, summary.latest_updated_at
       FROM summary
       LEFT JOIN LATERAL (
-        SELECT * FROM filtered ORDER BY created_at DESC, id DESC LIMIT ${query.pageSize} OFFSET ${offset}
+        SELECT * FROM filtered ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT ${query.pageSize} OFFSET ${offset}
       ) AS page ON true
     `;
     const metadata = rows[0];

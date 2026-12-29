@@ -3,7 +3,7 @@ import test from "node:test";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { isIdentityId, normalizeEmail, parseOwnerGrants } from "../src/grants.js";
 import { verifyDashboardAccessJwt } from "../src/dashboard-auth.js";
-import { dashboardJs, dashboardHtml } from "../src/dashboard-page.js";
+import { dashboardCss, dashboardJs, dashboardHtml } from "../src/dashboard-page.js";
 
 const rawGrants = JSON.stringify({
   "owner@example.com": {
@@ -62,7 +62,19 @@ test("dashboard Access JWT requires the expected issuer, audience, and exact own
 test("dashboard page renders user data only through safe text nodes and uses no inline script", () => {
   assert.match(dashboardHtml, /lang="ja"/);
   assert.match(dashboardHtml, /\/dashboard\/app\.js/);
+  assert.match(dashboardHtml, /details id="filter-panel"/);
+  assert.match(dashboardHtml, /もっと過去を見る/);
   assert.match(dashboardJs, /textContent/);
   assert.doesNotMatch(dashboardJs, /\.innerHTML\s*=/);
   assert.doesNotMatch(dashboardHtml, /<script>(?!\s*<\/script>)/);
+});
+
+test("dashboard chat maps request and response to their real agents and timestamps", () => {
+  assert.match(dashboardJs, /actor: item\.origin/);
+  assert.match(dashboardJs, /actor: item\.assignee/);
+  assert.match(dashboardJs, /item\.responseAt \|\| item\.updatedAt/);
+  assert.match(dashboardJs, /timeZone: "Asia\/Tokyo"/);
+  assert.match(dashboardJs, /タスク情報/);
+  assert.match(dashboardCss, /@media\(max-width:620px\)/);
+  assert.match(dashboardCss, /data-theme="dark"/);
 });
